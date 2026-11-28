@@ -13,15 +13,6 @@
 
 ## 2. Надёжность и управление ресурсами
 
-- [ ] **Условный SDXL forward-streaming эксперимент**
-  Начинать только если `pread`-once (~6–7 GB) недостаточно. Ветка-эксперимент
-  `exp/sdxl-forward-streaming`: собирать down/mid/up-блоки через streaming
-  VarBuilder, выполнять публичный Candle forward, удалять веса, синхронизировать
-  device; маленькие компоненты (conv_in, time embedding, conv_out) резидентны.
-  Архитектура из `sdxl/config.rs`, не хардкод Araminta. Kill-критерии: выход
-  не совпадает численно; экономия < 30% относительно `pread`-once; память
-  копится в Metal pool; замедление > ~2×; нужен полный ручной forward.
-
 - [ ] **Добавить проверки Ctrl-C между длительными подэтапами**
   Проверять interrupt между загрузкой крупных компонентов и между VAE-тайлами.
   Синхронные скачивание, model forward и decode одного тайла могут оставаться
@@ -102,9 +93,9 @@
 ## 6. Тестирование и CI
 
 - [ ] **Добавить unit-тесты преобразований LoRA**
-  Покрыть `te_lora_base_to_weight_key`, `ldm_lora_base_to_unet_key`,
-  `greedy_tokenize`, alpha/rank scaling, отсутствие совпадений и смешанные/неполные
-  ключи. Проверять не только успешные примеры, но и malformed input.
+  Частично сделано в PR #42 (планирование diffusers/ldm, alpha/rank scaling,
+  zero-match, неполные пары). Осталось: `te_lora_base_to_weight_key`,
+  `greedy_tokenize`, malformed input.
 
 - [ ] **Добавить integration smoke-test запуска**
   `--cpu --n-steps 1` не удешевляет загрузку модели, поэтому полный model smoke
@@ -139,6 +130,10 @@
 ---
 
 ## Уже реализовано
+
+- [x] **Условный SDXL forward-streaming эксперимент** — отменён: после PR #44
+  plain SDXL укладывается в 5,64 GB RSS, что достаточно; вложения в послойный
+  forward с kill-критериями не требуются.
 
 - [x] **`pread`-once для обычного SDXL UNet** — PR #44.
   `StreamingTensors` вынесен из `lora.rs` в общий модуль
