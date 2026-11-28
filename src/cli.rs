@@ -96,8 +96,8 @@ pub struct Args {
     pub verbose: bool,
 
     /// Load text encoders sequentially instead of in parallel.
-    /// Reduces peak VRAM during text encoding (~9 GB savings on FLUX)
-    /// at the cost of slightly slower startup.
+    /// Reduces peak RAM/VRAM during text encoding (~9 GB savings on FLUX,
+    /// one encoder at a time on SDXL) at the cost of slightly slower startup.
     #[arg(long)]
     pub sequential_te: bool,
 
@@ -202,9 +202,6 @@ pub fn ignored_flag_warnings(args: &Args) -> Vec<String> {
     } else {
         if args.gguf.is_some() {
             w.push("--gguf is FLUX-only and ignored by SDXL".into());
-        }
-        if args.sequential_te {
-            w.push("--sequential-te is FLUX-only and ignored by SDXL".into());
         }
         if args.flux_guidance != 3.5 {
             w.push(
@@ -420,14 +417,15 @@ mod tests {
             "araminta",
             "--gguf",
             "flux.gguf",
-            "--sequential-te",
             "--flux-guidance",
             "2.0",
         ]);
-        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(w.len(), 2, "{w:?}");
         assert!(w.iter().any(|m| m.contains("--gguf")));
-        assert!(w.iter().any(|m| m.contains("--sequential-te")));
         assert!(w.iter().any(|m| m.contains("--flux-guidance")));
+        // --sequential-te applies to both pipelines, so it must not warn.
+        let w = warnings(&["--model", "araminta", "--sequential-te"]);
+        assert!(w.is_empty(), "{w:?}");
     }
 
     #[test]

@@ -240,32 +240,46 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
                 dtype,
                 use_guide_scale,
             };
-            let te1_path = model_file("text_encoder/model.safetensors")?;
-            crate::hub::log_model_size(&te1_path, "CLIP-1 (ViT-L/14)");
-            let emb1 = sdxl_clip_emb(
-                &ctx,
-                &tok1,
-                te1_path,
-                &sd_config.clip,
-                lora_map
-                    .as_ref()
-                    .map(|m| (m.as_ref(), "lora_te1_", args.lora_scale)),
-            )?;
             let clip2_config = sd_config
                 .clip2
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("SDXL config missing clip2"))?;
+            // Resolve both weight paths up front (cheap on an HF cache hit),
+            // then load and encode the two encoders — in parallel by default,
+            // sequentially with --sequential-te to bound peak memory.
+            let te1_path = model_file("text_encoder/model.safetensors")?;
             let te2_path = model_file("text_encoder_2/model.safetensors")?;
-            crate::hub::log_model_size(&te2_path, "CLIP-2 (ViT-bigG)");
-            let emb2 = sdxl_clip_emb(
-                &ctx,
-                &tok2,
-                te2_path,
-                clip2_config,
-                lora_map
-                    .as_ref()
-                    .map(|m| (m.as_ref(), "lora_te2_", args.lora_scale)),
-            )?;
+            let lora1 = lora_map
+                .as_ref()
+                .map(|m| (m.as_ref(), "lora_te1_", args.lora_scale));
+            let lora2 = lora_map
+                .as_ref()
+                .map(|m| (m.as_ref(), "lora_te2_", args.lora_scale));
+            let load_te1 = || -> Result<Tensor> {
+                crate::hub::log_model_size(&te1_path, "CLIP-1 (ViT-L/14)");
+                sdxl_clip_emb(&ctx, &tok1, te1_path, &sd_config.clip, lora1)
+            };
+            let load_te2 = || -> Result<Tensor> {
+                crate::hub::log_model_size(&te2_path, "CLIP-2 (ViT-bigG)");
+                sdxl_clip_emb(&ctx, &tok2, te2_path, clip2_config, lora2)
+            };
+            let (emb1, emb2) = if args.sequential_te {
+                (load_te1()?, load_te2()?)
+            } else {
+                // CLIP-1 and CLIP-2 are independent — load and encode in
+                // parallel (same scoped-thread pattern as FLUX).
+                std::thread::scope(|s| {
+                    let h1 = s.spawn(load_te1);
+                    let h2 = s.spawn(load_te2);
+                    let emb1 = h1
+                        .join()
+                        .map_err(|e| anyhow::anyhow!("CLIP-1 thread panicked: {e:?}"))??;
+                    let emb2 = h2
+                        .join()
+                        .map_err(|e| anyhow::anyhow!("CLIP-2 thread panicked: {e:?}"))??;
+                    Ok::<_, anyhow::Error>((emb1, emb2))
+                })?
+            };
 
             let mut save_map = HashMap::new();
             save_map.insert("emb1".to_string(), emb1.to_device(&Device::Cpu)?);
