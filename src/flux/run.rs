@@ -25,6 +25,11 @@ struct FluxPrepared {
     vae: flux::autoencoder::AutoEncoder,
     t5_emb: Tensor,
     clip_emb: Tensor,
+    // Seed-independent sampling state, built once in prepare: img_ids depends
+    // only on height/width, txt_ids only on the T5 sequence length. With
+    // batch size 1, txt/vec are the embeddings themselves (no repeat copies).
+    img_ids: Tensor,
+    txt_ids: Tensor,
 }
 
 #[derive(Default)]
@@ -126,6 +131,17 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     info!("T5: {:?}", t5_emb.shape());
     info!("CLIP: {:?}", clip_emb.shape());
 
+    // img_ids/txt_ids do not depend on the seed — build them once via a dummy
+    // noise-shaped tensor instead of recomputing per generate() call.
+    let dummy_img = Tensor::zeros(
+        (1, 16, height.div_ceil(16) * 2, width.div_ceil(16) * 2),
+        dtype,
+        &flux_device,
+    )?;
+    let state = flux::sampling::State::new(&t5_emb, &clip_emb, &dummy_img)?;
+    let (img_ids, txt_ids) = (state.img_ids, state.txt_ids);
+    drop(dummy_img);
+
     // FLUX DiT
     let cfg = match args.model {
         Model::Dev | Model::DevGguf => flux::model::Config::dev(),
@@ -210,16 +226,24 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         vae,
         t5_emb,
         clip_emb,
+        img_ids,
+        txt_ids,
     })
 }
 
 fn generate_flux(p: &FluxPrepared, args: &Args) -> Result<()> {
-    let img = flux::sampling::get_noise(1, p.height, p.width, &p.flux_device)?.to_dtype(p.dtype)?;
-    let state = flux::sampling::State::new(&p.t5_emb, &p.clip_emb, &img)?;
+    let noise =
+        flux::sampling::get_noise(1, p.height, p.width, &p.flux_device)?.to_dtype(p.dtype)?;
+    // Patchify the noise exactly like State::new does; the other state
+    // tensors (img_ids/txt_ids/txt/vec) are seed-independent and come from
+    // prepare, so no per-seed copies of the embeddings are made.
+    let (bs, c, h, w) = noise.dims4()?;
+    let mut img = noise
+        .reshape((bs, c, h / 2, 2, w / 2, 2))?
+        .permute((0, 2, 4, 1, 3, 5))?
+        .reshape((bs, h / 2 * w / 2, c * 4))?;
     let denoised = {
         let n_steps = p.timesteps.len().saturating_sub(1);
-        let b_sz = state.img.dim(0)?;
-        let mut img = state.img.clone();
         let pb = crate::progress::denoising_bar(n_steps);
         for (step, window) in p.timesteps.windows(2).enumerate() {
             if crate::signals::interrupted() {
@@ -227,16 +251,16 @@ fn generate_flux(p: &FluxPrepared, args: &Args) -> Result<()> {
                 anyhow::bail!("interrupted by user");
             }
             let (t_curr, t_prev) = (window[0], window[1]);
-            let t_vec = Tensor::full(t_curr as f32, b_sz, &p.flux_device)?;
+            let t_vec = Tensor::full(t_curr as f32, bs, &p.flux_device)?;
             let step_start = std::time::Instant::now();
             let pred = flux::WithForward::forward(
                 &p.model,
                 &img,
-                &state.img_ids,
-                &state.txt,
-                &state.txt_ids,
+                &p.img_ids,
+                &p.t5_emb,
+                &p.txt_ids,
                 &t_vec,
-                &state.vec,
+                &p.clip_emb,
                 p.guidance.as_ref(),
             )?;
             img = (img + (pred * (t_prev - t_curr))?)?;
@@ -248,7 +272,6 @@ fn generate_flux(p: &FluxPrepared, args: &Args) -> Result<()> {
         pb.finish_with_message("done");
         img
     };
-    drop(state);
     let unpacked = flux::sampling::unpack(&denoised, p.height, p.width)?;
     // The VAE decoder weights are always F32; cast the latent to match. Without
     // this, BF16 latents from Metal inference fail with a conv2d dtype mismatch.
@@ -327,6 +350,34 @@ fn load_and_encode_t5(
     tokens.resize(256, 0);
     let emb = model.forward(&Tensor::new(&tokens[..], device)?.unsqueeze(0)?)?;
     Ok(emb.to_device(flux_device)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The inline noise patchify in `generate_flux` must produce exactly what
+    /// candle's `State::new` builds — guard against candle changing the layout.
+    #[test]
+    fn patchify_matches_state_new() -> Result<()> {
+        let dev = Device::Cpu;
+        let img = Tensor::randn(0f32, 1f32, (1, 16, 6, 8), &dev)?;
+        let t5 = Tensor::zeros((1, 5, 4), DType::F32, &dev)?;
+        let clip = Tensor::zeros((1, 8), DType::F32, &dev)?;
+        let state = flux::sampling::State::new(&t5, &clip, &img)?;
+        let (bs, c, h, w) = img.dims4()?;
+        let patched = img
+            .reshape((bs, c, h / 2, 2, w / 2, 2))?
+            .permute((0, 2, 4, 1, 3, 5))?
+            .reshape((bs, h / 2 * w / 2, c * 4))?;
+        assert_eq!(patched.shape(), state.img.shape());
+        let diff = (patched - state.img)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(diff, 0.0);
+        Ok(())
+    }
 }
 
 fn load_and_encode_clip(

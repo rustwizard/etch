@@ -71,10 +71,6 @@
 
 ## 5. Производительность
 
-- [ ] **FLUX: кэшировать `img_ids` в `prepare`**
-  Они зависят только от height/width и не должны пересчитываться для каждого seed.
-  Проверить, что per-seed state не сохраняет лишние ссылки/копии больших тензоров.
-
 - [ ] **T5: эксперимент с усечением padding**
   Сейчас T5 всегда обрабатывает 256 токенов. Усечение может ускорить короткие
   промпты, но candle-T5 не маскирует pad-токены, поэтому embeddings и изображения
@@ -125,6 +121,15 @@
 ---
 
 ## Уже реализовано
+
+- [x] **FLUX: кэшировать `img_ids` в `prepare`** — PR #TBD.
+  `img_ids` и `txt_ids` зависят только от height/width и длины T5-sequences, не
+  от seed — теперь строятся один раз в `prepare` через `State::new` на
+  dummy-тензоре формы шума. Per-seed в `generate` остался только noise +
+  patchify; заодно убраны per-seed копии эмбеддингов (`t5_emb.repeat(1)` /
+  `clip_emb.repeat(1)` при batch=1 заменены прямым использованием тензоров).
+  Регрессионный тест `patchify_matches_state_new` сторожит совпадение
+  inline-patchify с candle `State::new` (60 тестов).
 
 - [x] **SDXL: параллельная загрузка text encoder'ов** — PR #45.
   При cache-miss CLIP-1 (ViT-L/14) и CLIP-2 (ViT-bigG) грузятся и кодируют
