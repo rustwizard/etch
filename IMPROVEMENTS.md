@@ -122,7 +122,7 @@
 
 ## Уже реализовано
 
-- [x] **FLUX: кэшировать `img_ids` в `prepare`** — PR #TBD.
+- [x] **FLUX: кэшировать `img_ids` в `prepare`** — PR #46.
   `img_ids` и `txt_ids` зависят только от height/width и длины T5-sequences, не
   от seed — теперь строятся один раз в `prepare` через `State::new` на
   dummy-тензоре формы шума. Per-seed в `generate` остался только noise +
