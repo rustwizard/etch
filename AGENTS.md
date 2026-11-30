@@ -192,7 +192,7 @@ The two-phase split lets batch runs (`--seed-range`) load weights once instead o
 - Full FLUX DiT loads BF16 safetensors; GGUF loads quantized weights from HF `city96` repos or a local `--gguf` path.
 - For GGUF, the DiT device is forced to CPU and dtype to F32.
 - Guidance tensor is `None` for `schnell` (distilled) and `Some(Tensor::full(flux_guidance))` for `dev`.
-- `prepare` loads text embeddings (or reuses the disk cache), DiT, and VAE; per-seed state (latents, img_ids, vec) is rebuilt in `generate`. The DiT stays resident during VAE decode so batch runs reuse it — see the memory gotcha below.
+- `prepare` loads text embeddings (or reuses the disk cache), DiT, and VAE, and builds the seed-independent sampling tensors (`img_ids`, `txt_ids`) once via `State::new` on a dummy noise-shaped tensor; per-seed work in `generate` is just noise + patchify (no per-seed copies of the embeddings). The DiT stays resident during VAE decode so batch runs reuse it — see the memory gotcha below.
 - Latents are cast to F32 before VAE decode (the VAE always runs in F32).
 - VAE decode uses F32 and can be offloaded to CPU with `--vae-cpu`.
 
