@@ -290,6 +290,26 @@ pub fn validate_args(args: &Args) -> Result<()> {
             "--flux-guidance must be a finite number in 0.0–100.0 (typical range 1.0–5.0), got {g}"
         );
     }
+    // SDXL is the only consumer of these; validating here fails before a
+    // model download instead of after it, and `inf` would otherwise reach the
+    // CFG combine and produce a non-finite prediction.
+    if matches!(args.model, Model::Araminta) {
+        let g = args.guidance_scale;
+        anyhow::ensure!(
+            g.is_finite() && g > 0.0 && g <= 100.0,
+            "--guidance-scale must be a finite number in 0.0–100.0 (typical range 5.0–10.0), got {g}"
+        );
+        let s = args.lora_scale;
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&s),
+            "--lora-scale must be in 0.0–1.0, got {s}"
+        );
+        let c = args.clip_skip;
+        anyhow::ensure!(
+            (1..=12).contains(&c),
+            "--clip-skip must be in 1–12, got {c}"
+        );
+    }
     Ok(())
 }
 
@@ -525,6 +545,32 @@ mod tests {
         }
         // Models that ignore --flux-guidance are not constrained by it.
         let a = args_from(&["--model", "schnell", "--flux-guidance", "NaN"]);
+        assert!(validate_args(&a).is_ok());
+    }
+
+    #[test]
+    fn sdxl_flag_bounds_validation() {
+        // Defaults and boundary values pass.
+        for extra in [&[][..], &["--guidance-scale", "100.0"][..]] {
+            let mut argv = vec!["--model", "araminta"];
+            argv.extend_from_slice(extra);
+            let a = args_from(&argv);
+            assert!(validate_args(&a).is_ok(), "argv {argv:?} must pass");
+        }
+        for (flag, value) in [
+            ("--guidance-scale", "inf"),
+            ("--guidance-scale", "NaN"),
+            ("--guidance-scale", "100.1"),
+            ("--lora-scale", "1.5"),
+            ("--clip-skip", "0"),
+            ("--clip-skip", "13"),
+        ] {
+            let a = args_from(&["--model", "araminta", flag, value]);
+            let err = validate_args(&a).expect_err(&format!("{flag} {value} must be rejected"));
+            assert!(err.to_string().contains(flag), "{err}");
+        }
+        // FLUX models ignore these flags, so they are not constrained by them.
+        let a = args_from(&["--model", "schnell", "--guidance-scale", "inf"]);
         assert!(validate_args(&a).is_ok());
     }
 

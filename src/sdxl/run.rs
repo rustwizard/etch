@@ -65,8 +65,8 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     let n_steps = args.n_steps.unwrap_or(20);
     let guidance_scale = args.guidance_scale;
     anyhow::ensure!(
-        guidance_scale > 0.0,
-        "--guidance-scale must be positive, got {guidance_scale}"
+        guidance_scale.is_finite() && guidance_scale > 0.0 && guidance_scale <= 100.0,
+        "--guidance-scale must be a finite number in 0.0–100.0, got {guidance_scale}"
     );
     anyhow::ensure!(
         (0.0..=1.0).contains(&args.lora_scale),
@@ -74,7 +74,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         args.lora_scale
     );
     anyhow::ensure!(
-        args.clip_skip >= 1 && args.clip_skip <= 12,
+        (1..=12).contains(&args.clip_skip),
         "--clip-skip must be in 1–12, got {}",
         args.clip_skip
     );
