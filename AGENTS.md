@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-59 tests pass.
+60 tests pass.
 
 Further tests are documented in `IMPROVEMENTS.md`, including:
 
@@ -261,6 +261,8 @@ Defined in `src/cli.rs` (clap derive). Key flags:
 ## Spec-driven changes (OpenSpec)
 
 The repo uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) 2.x. Current behavior is described in `openspec/specs/`; a planned change lives in `openspec/changes/<name>/` and is merged into the specs when archived.
+
+`openspec/specs/` is the normative behavior contract; this file is the architecture guide. When they disagree, the spec states what the CLI is supposed to do and the stale side is a bug to fix.
 
 Agent skills are generated into `.agents/skills/` (shared by DSH, GigaCode, OpenCode) and `.claude/skills/` (Claude Code). They are tool output — regenerate with `openspec update` after a CLI upgrade, never hand-edit.
 

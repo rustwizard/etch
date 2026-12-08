@@ -12,7 +12,7 @@ See `proposal.md` — Why. Constraints that shape the approach:
   `src/safetensors_stream.rs`, `src/lora.rs`, `src/flux/*` and `src/sdxl/*`. Both pipelines
   are covered; neither is changed.
 - The behavior already exists and ships; the specs are a baseline, not a plan.
-- Existing unit tests (`cargo test`, 59 tests) already pin several of these claims:
+- Existing unit tests (`cargo test`, 60 tests) already pin several of these claims:
   CLI validation and warnings, seed-range bounds, output extension checks, VAE tiling
   normalization, cache keys and corrupt-entry recovery, LoRA planning, and the noise
   patchify layout. The specs are written so those tests are the natural anchor for each
@@ -123,3 +123,29 @@ migration, no cache or log format change, so nothing on disk needs invalidating.
   would change the `runtime-safety` reproducibility requirement, so it needs its own change.
 - Should `log.jsonl` records get a schema version field before more fields accumulate?
   Deferrable; the current shape is documented as-is.
+
+## Test anchors
+
+Every scenario that can be anchored to a unit test names its anchor. Anything not listed
+here (full denoising, model download, device selection, Ctrl-C, `log.jsonl` shape) is
+verified by reading the code and by the documented `--cpu --n-steps 1` smoke run, because
+CI does not load weights.
+
+| Capability | Scenario area | Anchor |
+|---|---|---|
+| `cli` | seed range parsing, bounds, mutual exclusion | `cli::tests::seed_range_parses_inclusive`, `cli::tests::seed_range_rejects_bad_input`, `cli::tests::seed_range_rejects_oversized_batches` |
+| `cli` | output path and extension | `cli::tests::output_extension_validation` |
+| `cli` | step count bounds | `cli::tests::n_steps_validation` |
+| `cli` | dimensions and tiling bounds | `cli::tests::dimension_validation`, `cli::tests::vae_tiling_validation` |
+| `cli` | defaults emit no warnings | `cli::tests::flux_defaults_produce_no_warnings`, `cli::tests::sdxl_defaults_produce_no_warnings` |
+| `cli` | ignored-flag warnings | `cli::tests::flux_only_flags_warn_on_sdxl`, `cli::tests::sdxl_only_flags_warn_on_flux`, `cli::tests::schnell_warns_on_flux_guidance`, `cli::tests::uncond_prompt_without_cfg_warns` |
+| `cli` | guidance validation per model | `cli::tests::flux_guidance_validation` |
+| `flux-pipeline` | prepare builds seed-independent sampling state | `flux::run::tests::patchify_matches_state_new` |
+| `sdxl-pipeline` | UNet architecture from `unet/config.json` | `sdxl::config::tests::*` |
+| `sdxl-pipeline` | LoRA planning, merge math, lazy backend | `lora::tests::*` |
+| `sdxl-pipeline` | scheduler math and timesteps | `schedulers::tests::*` |
+| `embeddings-cache` | key stability and part collisions | `cache::tests::same_parts_give_stable_key`, `cache::tests::part_count_and_empty_parts_do_not_collide`, `cache::tests::part_splits_do_not_collide` |
+| `embeddings-cache` | LoRA content invalidates the key | `cache::tests::changed_lora_content_changes_key` |
+| `embeddings-cache` | miss vs corrupt entry, overwrite | `cache::tests::get_distinguishes_miss_from_corrupt_entry`, `cache::tests::get_reports_access_errors_instead_of_miss`, `cache::tests::set_replaces_corrupt_entry`, `cache::tests::set_get_roundtrip` |
+| `runtime-safety` | output file formats | `image::tests::saves_valid_png`, `image::tests::saves_valid_jpeg`, `image::tests::rejects_non_rgb` |
+| `runtime-safety` | tiled decode normalization | `vae_tiling::tests::constant_latent_stays_constant` |
