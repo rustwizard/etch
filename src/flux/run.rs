@@ -76,13 +76,11 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     // GGUF weights dequantize to F32; mixing BF16 tensors with F32 weights fails in matmul.
     let dtype = if is_gguf { DType::F32 } else { dtype };
 
-    let bf_repo = {
-        let name = match args.model {
-            Model::Dev | Model::DevGguf => "black-forest-labs/FLUX.1-dev",
-            _ => "black-forest-labs/FLUX.1-schnell",
-        };
-        api.repo(hf_hub::Repo::model(name.to_string()))
+    let bf_repo_name = match args.model {
+        Model::Dev | Model::DevGguf => "black-forest-labs/FLUX.1-dev",
+        _ => "black-forest-labs/FLUX.1-schnell",
     };
+    let bf_repo = api.repo(hf_hub::Repo::model(bf_repo_name.to_string()));
 
     let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
     if cache.is_none() {
@@ -175,14 +173,14 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         };
         let gguf_file = gguf_file.as_str();
         let gguf_hf_repo = api.repo(hf_hub::Repo::model(gguf_repo.to_string()));
-        let path = crate::hub::fetch(&gguf_hf_repo, gguf_file)?;
+        let path = crate::hub::fetch(gguf_repo, &gguf_hf_repo, gguf_file)?;
         crate::hub::log_model_size(&path, "FLUX DiT (GGUF)");
         let vb = load_gguf(&path, gguf_file)?;
         FluxModel::Quantized(Box::new(flux::quantized_model::Flux::new(&cfg, vb)?))
     } else {
         let model_file = match args.model {
-            Model::Dev => crate::hub::fetch(&bf_repo, "flux1-dev.safetensors")?,
-            _ => crate::hub::fetch(&bf_repo, "flux1-schnell.safetensors")?,
+            Model::Dev => crate::hub::fetch(bf_repo_name, &bf_repo, "flux1-dev.safetensors")?,
+            _ => crate::hub::fetch(bf_repo_name, &bf_repo, "flux1-schnell.safetensors")?,
         };
         crate::hub::log_model_size(&model_file, "FLUX DiT");
         // SAFETY: file is owned by the HF cache and not modified during inference.
@@ -204,7 +202,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     } else {
         device.clone()
     };
-    let ae_path = crate::hub::fetch(&bf_repo, "ae.safetensors")?;
+    let ae_path = crate::hub::fetch(bf_repo_name, &bf_repo, "ae.safetensors")?;
     crate::hub::log_model_size(&ae_path, "VAE");
     // SAFETY: file is owned by the HF cache and not modified during inference.
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[ae_path], DType::F32, &vae_device)? };
@@ -336,17 +334,20 @@ fn load_and_encode_t5(
     flux_device: &Device,
 ) -> Result<Tensor> {
     let api = hf_hub::api::sync::Api::new()?;
-    let repo = api.model("mcmonkey/google_t5-v1_1-xxl_encoderonly".to_string());
-    let t5_path = crate::hub::fetch(&repo, "model.safetensors")?;
+    let t5_repo_id = "mcmonkey/google_t5-v1_1-xxl_encoderonly";
+    let repo = api.model(t5_repo_id.to_string());
+    let t5_path = crate::hub::fetch(t5_repo_id, &repo, "model.safetensors")?;
     crate::hub::log_model_size(&t5_path, "T5-v1.1-XXL");
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[t5_path], dtype, device)? };
     let config: t5::Config = serde_json::from_str(&std::fs::read_to_string(crate::hub::fetch(
+        t5_repo_id,
         &repo,
         "config.json",
     )?)?)?;
     let mut model = t5::T5EncoderModel::load(vb, &config)?;
-    let mt5_repo = api.model("lmz/mt5-tokenizers".to_string());
-    let tokenizer_file = crate::hub::fetch(&mt5_repo, "t5-v1_1-xxl.tokenizer.json")?;
+    let mt5_repo_id = "lmz/mt5-tokenizers";
+    let mt5_repo = api.model(mt5_repo_id.to_string());
+    let tokenizer_file = crate::hub::fetch(mt5_repo_id, &mt5_repo, "t5-v1_1-xxl.tokenizer.json")?;
     let tokenizer = Tokenizer::from_file(tokenizer_file).map_err(E::msg)?;
     let mut tokens = tokenizer
         .encode(args.prompt.as_str(), true)
@@ -393,10 +394,9 @@ fn load_and_encode_clip(
     flux_device: &Device,
 ) -> Result<Tensor> {
     let api = hf_hub::api::sync::Api::new()?;
-    let repo = api.repo(hf_hub::Repo::model(
-        "openai/clip-vit-large-patch14".to_string(),
-    ));
-    let clip_path = crate::hub::fetch(&repo, "model.safetensors")?;
+    let clip_repo_id = "openai/clip-vit-large-patch14";
+    let repo = api.repo(hf_hub::Repo::model(clip_repo_id.to_string()));
+    let clip_path = crate::hub::fetch(clip_repo_id, &repo, "model.safetensors")?;
     crate::hub::log_model_size(&clip_path, "CLIP ViT-L/14");
     let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[clip_path], dtype, device)? };
     let config = clip::text_model::ClipTextConfig {
@@ -411,8 +411,8 @@ fn load_and_encode_clip(
         num_attention_heads: 12,
     };
     let model = clip::text_model::ClipTextTransformer::new(vb.pp("text_model"), &config)?;
-    let tokenizer =
-        Tokenizer::from_file(crate::hub::fetch(&repo, "tokenizer.json")?).map_err(E::msg)?;
+    let tokenizer = Tokenizer::from_file(crate::hub::fetch(clip_repo_id, &repo, "tokenizer.json")?)
+        .map_err(E::msg)?;
     let tokens = tokenizer
         .encode(args.prompt.as_str(), true)
         .map_err(E::msg)?

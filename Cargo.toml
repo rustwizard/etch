@@ -27,6 +27,9 @@ indicatif = "0.17"
 sha2 = "0.10"
 dirs = "5"
 ctrlc = "3"
+# Direct edge only to match `ureq::Error` variants from `hf_hub::ApiError`;
+# hf-hub already compiles ureq 2 for its sync API, so this adds no new code.
+ureq = { version = "2", default-features = false }
 
 [profile.release]
 opt-level = 3

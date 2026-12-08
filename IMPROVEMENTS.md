@@ -44,11 +44,6 @@
   `euler-a-karras`). Ошибка записи лога после сохранения изображения должна быть
   warning, а не завершать оставшийся батч.
 
-- [ ] **Добавить контекст ошибок HuggingFace Hub**
-  В `hub::fetch` указывать репозиторий и файл. Для 401/403 добавлять подсказку
-  про `HF_TOKEN`/`huggingface-cli login`, для сетевых ошибок — понятный контекст,
-  не подменяя исходную цепочку ошибки.
-
 - [ ] **Закрыть оставшиеся silently ignored комбинации флагов**
   Предупреждать о `--quantization` с полным FLUX, `--lora-scale` без `--lora`,
   `--vae-tile-overlap` без tiling. По возможности использовать явность аргумента
@@ -121,6 +116,16 @@
 ---
 
 ## Уже реализовано
+
+- [x] **Контекст ошибок HuggingFace Hub** — PR #TBD.
+  `hub::fetch` принимает `repo_id` явно и оборачивает ошибку Hub контекстом
+  `failed to fetch '<file>' from '<repo>'`, сохраняя исходную ошибку в cause-цепочке
+  (она же попадает в failure-запись `log.jsonl`). Для 401/403 добавляется подсказка
+  про gated/private репозиторий и `HF_TOKEN`/`huggingface-cli login`, для
+  `ureq::Error::Transport` — про сеть/прокси/`HF_ENDPOINT`; классификация рекурсивно
+  проходит через `ApiError::TooManyRetries`. Чтобы матчить enum статуса, а не строки,
+  `ureq` добавлен прямой зависимостью (он и так коммитится через sync-API `hf-hub`).
+  Поведение зафиксировано новой capability-спекой `openspec/specs/hub-fetch/spec.md`.
 
 - [x] **FLUX: кэшировать `img_ids` в `prepare`** — PR #46.
   `img_ids` и `txt_ids` зависят только от height/width и длины T5-sequences, не
