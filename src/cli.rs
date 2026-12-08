@@ -552,4 +552,86 @@ mod tests {
         assert!(validate_vae_tiling(128, 8, 96, 96).is_err());
         assert!(validate_vae_tiling(128, 8, 128, 128).is_ok());
     }
+
+    /// Render every accepted long flag with its defaults and enumerated values.
+    /// Kept separate so the pin test and the temporary dump share one source.
+    fn cli_surface_lines(cmd: clap::Command) -> Vec<String> {
+        let mut lines: Vec<String> = cmd
+            .get_arguments()
+            .filter(|arg| !matches!(arg.get_id().as_str(), "help" | "version"))
+            .filter_map(|arg| {
+                let long = arg.get_long()?;
+                let defaults: Vec<String> = arg
+                    .get_default_values()
+                    .iter()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .collect();
+                let values: Vec<String> = arg
+                    .get_possible_values()
+                    .iter()
+                    .map(|v| v.get_name().to_string())
+                    .collect();
+                Some(format!(
+                    "--{long} default=[{}] values=[{}]",
+                    defaults.join(","),
+                    values.join(",")
+                ))
+            })
+            .collect();
+        lines.sort();
+        lines
+    }
+
+    /// Pins the accepted long flags, their defaults and enumerated values.
+    ///
+    /// `cli/spec.md` promises that flag names, defaults and enum values are a
+    /// breaking contract. This pin makes that promise testable: any drift fails
+    /// here instead of reaching a user script.
+    #[test]
+    fn cli_surface_is_pinned() {
+        use clap::CommandFactory;
+        let actual = cli_surface_lines(Args::command());
+        let pinned: Vec<String> = PINNED_CLI_SURFACE.iter().map(|s| s.to_string()).collect();
+        if actual == pinned {
+            return;
+        }
+        let added: Vec<&String> = actual.iter().filter(|l| !pinned.contains(l)).collect();
+        let removed: Vec<&String> = pinned.iter().filter(|l| !actual.contains(l)).collect();
+        panic!(
+            "CLI surface drifted.\n\
+             If intended: update openspec/specs/cli/spec.md and PINNED_CLI_SURFACE.\n\
+             added: {added:?}\n\
+             removed: {removed:?}"
+        );
+    }
+
+    /// Every accepted long flag with its defaults and enumerated values, sorted.
+    /// Regenerate deliberately from the panic output of `cli_surface_is_pinned`.
+    static PINNED_CLI_SURFACE: &[&str] = &[
+        "--clip-skip default=[1] values=[]",
+        "--cpu default=[] values=[true,false]",
+        "--dtype default=[] values=[f32,bf16,f16]",
+        "--flux-guidance default=[3.5] values=[]",
+        "--gguf default=[] values=[]",
+        "--guidance-scale default=[7.5] values=[]",
+        "--height default=[] values=[]",
+        "--local-model default=[] values=[]",
+        "--lora default=[] values=[]",
+        "--lora-scale default=[1] values=[]",
+        "--model default=[schnell] values=[schnell,dev,schnell-gguf,dev-gguf,araminta]",
+        "--n-steps default=[] values=[]",
+        "--output default=[] values=[]",
+        "--prompt default=[A rusty robot walking on a beach] values=[]",
+        "--quantization default=[q8] values=[q8,q4]",
+        "--scheduler default=[euler-a] values=[euler-a,euler-a-karras,dpm2m-karras]",
+        "--seed default=[] values=[]",
+        "--seed-range default=[] values=[]",
+        "--sequential-te default=[] values=[true,false]",
+        "--uncond-prompt default=[] values=[]",
+        "--vae-cpu default=[] values=[true,false]",
+        "--vae-tile-overlap default=[8] values=[]",
+        "--vae-tile-size default=[0] values=[]",
+        "--verbose default=[] values=[true,false]",
+        "--width default=[] values=[]",
+    ];
 }

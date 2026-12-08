@@ -16,6 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate spec set
+        run: npx --yes @fission-ai/openspec@2.3.0 validate --all --strict
+        env:
+          OPENSPEC_TELEMETRY: "0"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -89,7 +89,9 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-60 tests pass.
+61 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+defaults and enum values, so renaming a flag or changing a default fails the suite — update
+that pin and `openspec/specs/cli/spec.md` together.
 
 Further tests are documented in `IMPROVEMENTS.md`, including:
 
@@ -107,6 +109,7 @@ integration tests separate from the full model smoke test.
 Two GitHub Actions workflows live in `.github/workflows/`:
 
 1. **`ci.yml`** — runs on push/PR to `master` on `ubuntu-latest`:
+   - `openspec validate --all --strict` (Node 22 via `setup-node`, CLI pinned to 2.3.0)
    - `cargo fmt --check`
    - `cargo check`
    - `cargo clippy -- -D warnings`
