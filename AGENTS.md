@@ -258,6 +258,26 @@ Defined in `src/cli.rs` (clap derive). Key flags:
 | `--vae-tile-size` | `0` (disabled) | Tile size in latent px for tiled VAE decode (0 = disabled). Recommended: 64 (SDXL), 128 (FLUX) |
 | `--vae-tile-overlap` | `8` | Overlap between VAE tiles in latent pixels |
 
+## Spec-driven changes (OpenSpec)
+
+The repo uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) 2.x. Current behavior is described in `openspec/specs/`; a planned change lives in `openspec/changes/<name>/` and is merged into the specs when archived.
+
+Agent skills are generated into `.agents/skills/` (shared by DSH, GigaCode, OpenCode) and `.claude/skills/` (Claude Code). They are tool output — regenerate with `openspec update` after a CLI upgrade, never hand-edit.
+
+Workflow:
+
+1. `/openspec-propose "<idea>"` — writes `proposal.md`, spec deltas, `design.md`, `tasks.md`. Planning only; no code edits.
+2. `/openspec-apply-change` — implements the tasks.
+3. `/openspec-archive-change` — merges the spec deltas into `openspec/specs/` and moves the change to `openspec/changes/archive/`.
+
+`/openspec-explore` thinks an idea through without writing artifacts, `/openspec-update-change` revises an existing plan, `/openspec-sync-specs` syncs deltas without archiving.
+
+Headless equivalents (scripts, agents without skills): `openspec new change <name>`, `openspec status --change <name> --json`, `openspec instructions <artifact> --change <name>`, `openspec validate`, `openspec list`, `openspec archive <name> --yes`.
+
+Project constraints for artifacts (CI gates, clippy deny, memory budget, CLI-as-contract) live in `openspec/config.yaml` — extend that file instead of repeating rules in prompts. Extra workflows (`new`, `continue`, `ff`, `verify`, `bulk-archive`, `onboard`) are available via `openspec config profile`.
+
+Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20+.
+
 ## Development conventions
 
 - `src/main.rs` denies `clippy::unwrap_used`. Use `?` or `.expect("reason")` with a message.

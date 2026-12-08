@@ -1,0 +1,51 @@
+schema: spec-driven
+
+context: |
+  etch is a single-crate Rust CLI (edition 2024, stable toolchain) for local
+  text-to-image generation with Candle: FLUX.1 (schnell/dev, plus GGUF variants)
+  and SDXL (araminta). Backends are Metal, CUDA and CPU; the `metal` and `cuda`
+  Cargo features are mutually exclusive.
+
+  Write all artifacts in English. Describe observable behavior, not a tour of
+  the codebase: AGENTS.md already documents the architecture.
+
+  Constraints every design and task list must respect:
+  - CI (no GPU features) runs cargo fmt --check, cargo check,
+    cargo clippy -- -D warnings and cargo test. Metal/CUDA-only paths must be
+    checked locally with --features metal or --features cuda.
+  - src/main.rs denies clippy::unwrap_used; use ? or .expect("reason").
+  - Do not add dependencies to Cargo.toml without calling it out in the proposal
+    and justifying it against the existing candle stack.
+  - cargo test must keep passing (currently 59 unit tests). A full model run
+    downloads tens of GB, so integration checks stay manual, not in CI.
+  - CLI flags are a user-facing contract: renaming a flag, changing its default
+    or altering output paths is a breaking change and must be listed explicitly
+    in the proposal.
+  - Memory is the binding constraint. Batch runs keep the DiT/UNet and the VAE
+    resident, so every proposal must state the expected peak RAM/VRAM impact and
+    name the mitigation (--vae-cpu, --vae-tile-size, GGUF, --sequential-te,
+    lazy LoRA merge).
+  - Weights come from public HuggingFace Hub repos only; no private or
+    credentials-gated repos beyond the existing FLUX.1-dev exception.
+  - Results are logged to log.jsonl; appends must stay atomic (one write_all on
+    an append-mode file).
+
+rules:
+  proposal:
+    - State what is out of scope.
+    - State the expected peak memory impact on GPU and on CPU-only runs.
+  design:
+    - Name the affected modules under src/ and whether both pipelines (FLUX and
+      SDXL) are touched; if only one is, say why.
+  tasks:
+    - Each task must be verifiable with cargo (build/clippy/test) or with a
+      documented manual run.
+
+operations:
+  apply:
+    guidance:
+      - Before reporting done, run cargo fmt --check, cargo clippy --features metal and cargo test.
+      - Update AGENTS.md whenever a change alters architecture, CLI flags, or a gotcha.
+  archive:
+    guidance:
+      - Summarize which capabilities changed and whether AGENTS.md or README.md needed updates.
