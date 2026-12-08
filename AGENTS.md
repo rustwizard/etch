@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-61 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+68 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -134,8 +134,9 @@ Source tree (`src/**/*.rs`):
 | `image.rs` | Save a 3-channel tensor to PNG or JPEG |
 | `logger.rs` | Append run results to `log.jsonl` |
 | `lora.rs` | LoRA merge planning (diffusers/ldm kohya formats), shared merge math, lazy UNet VarBuilder backend |
+| `noise.rs` | Host-side seeded noise: `randn(seed, dims, device)` and per-step seed derivation |
 | `progress.rs` | Shared `indicatif` denoising progress bar |
-| `schedulers.rs` | SDXL Karras Euler-A and DPM++ 2M Karras schedulers |
+| `schedulers.rs` | SDXL samplers: Euler ancestral, Karras Euler-A, DPM++ 2M Karras |
 | `signals.rs` | Ctrl-C handling: interrupt flag polled at step/seed boundaries |
 | `cache.rs` | Text embedding disk cache (avoid reloading T5/CLIP on repeat prompts) |
 | `vae_tiling.rs` | Tiled VAE decode for memory-constrained high-res images |
@@ -157,7 +158,7 @@ Source tree (`src/**/*.rs`):
 6. Calls `pipeline.prepare(...)` **once** — loads all weights (text encoders, DiT/UNet, VAE) and reusable state. A `prepare` failure is fatal.
 7. For each seed:
    - If the interrupt flag is set (Ctrl-C), exits with code 130.
-   - Sets seed on the device (warns on failure; CPU ignores it).
+   - Builds the seed's noise on the host (`src/noise.rs`) and copies it to the compute device.
    - Builds per-seed output path via `cli::output_for_seed`.
    - Creates parent directories.
    - Calls `pipeline.generate(...)` — reuses the prepared weights; the denoising loops poll the interrupt flag at step boundaries.
@@ -205,7 +206,7 @@ The two-phase split lets batch runs (`--seed-range`) load weights once instead o
 - Defaults: height 768, width 1024 (non-standard; SDXL spec is 1024×1024).
 - Default steps: 20.
 - Model source: `John6666/the-araminta-experiment-fv5-sdxl`, or a local diffusers directory via `--local-model`.
-- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`. Custom Karras schedulers live in `src/schedulers.rs`.
+- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`, all implemented in `src/schedulers.rs` (the library's Euler ancestral scheduler is replaced because its step noise cannot be seeded). Schedulers receive the seed at construction.
 - Loads two text encoders (CLIP-1 ViT-L/14, CLIP-2 ViT-bigG) in **parallel threads** via `std::thread::scope` (use `--sequential-te` to load them one at a time and bound peak memory) and concatenates embeddings along hidden dim to 2048.
 - Supports LoRA for UNet and both text encoders (`--lora`, `--lora-scale`).
 - Loads the UNet architecture from the model's own `unet/config.json` (diffusers format) for both the plain and LoRA paths; only the VarBuilder differs (`StreamingBackend` vs `LazyLoraBackend`).
@@ -240,7 +241,7 @@ Defined in `src/cli.rs` (clap derive). Key flags:
 | `--height` | 768 (FLUX) / 1024 (SDXL) | |
 | `--width` | 1360 (FLUX) / 1024 (SDXL) | |
 | `--n-steps` | 4 / 50 / 20 | Per model |
-| `--seed` | random | |
+| `--seed` | random | Reproducible on every backend, including CPU and GGUF |
 | `--seed-range` | — | `START-END`, e.g. `0-100` |
 | `--output` | `out/out-{seed}-{rand}.png` | |
 | `--model` | `schnell` | `schnell`, `dev`, `schnell-gguf`, `dev-gguf`, `araminta` |
@@ -293,7 +294,7 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 
 ## Key gotchas
 
-- **Seed not reproducible on CPU** — candle's CPU RNG cannot be seeded (`Device::set_seed` returns an error). `main.rs` seeds the pipeline's `noise_device()` (for FLUX GGUF that is the CPU, not the GPU) and prints a one-time warning when the noise device is CPU.
+- **Seeding is host-side, not device-side** — `main.rs` no longer calls `Device::set_seed`. `src/noise.rs` derives every random tensor (initial latent and ancestral sampler noise) from the seed with a host `StdRng` and copies it to the compute device, which is what makes `--seed` work on the CPU and on GGUF runs. Do not add a `Tensor::randn(..., device)` call in a pipeline: it would silently ignore `--seed`. Samplers take the seed at construction (`EulerAScheduler::new(n_steps, seed)`) and derive per-step seeds with `noise::derive_seed`. Determinism is per backend and dtype: noise values are identical across backends, final images are not (BF16 vs F32).
 - **`metal + cuda` is a compile error** — a `compile_error!` guard in `src/device.rs` rejects builds with both GPU features enabled; pick exactly one backend.
 - **GGUF models force dtype=F32 and DiT on CPU** — quantized weights dequantize to F32; mixing BF16 tensors with F32 weights fails in matmul. The DiT also runs on CPU to avoid device mismatches and Metal OOM.
 - **`--guidance-scale` is SDXL-only** (typical range ~5–10). FLUX dev uses `--flux-guidance` (default 3.5); `schnell` ignores guidance because it is distilled. These are separate flags with different semantics.

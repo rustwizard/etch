@@ -50,14 +50,6 @@ impl crate::pipeline::Pipeline for FluxPipeline {
             .ok_or_else(|| anyhow::anyhow!("FLUX pipeline not prepared"))?;
         generate_flux(p, args)
     }
-
-    fn noise_device(&self) -> &Device {
-        &self
-            .prepared
-            .as_ref()
-            .expect("FLUX pipeline prepared before noise_device")
-            .flux_device
-    }
 }
 
 fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepared> {
@@ -232,8 +224,14 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
 }
 
 fn generate_flux(p: &FluxPrepared, args: &Args) -> Result<()> {
-    let noise =
-        flux::sampling::get_noise(1, p.height, p.width, &p.flux_device)?.to_dtype(p.dtype)?;
+    // Noise is generated on the host from the seed so `--seed` is reproducible
+    // on every backend, including GGUF runs that denoise on the CPU.
+    let seed = args
+        .seed
+        .ok_or_else(|| anyhow::anyhow!("seed set before generate"))?;
+    let (latent_h, latent_w) = (p.height.div_ceil(16) * 2, p.width.div_ceil(16) * 2);
+    let noise = crate::noise::randn(seed, &[1, 16, latent_h, latent_w], &p.flux_device)?
+        .to_dtype(p.dtype)?;
     // Patchify the noise exactly like State::new does; the other state
     // tensors (img_ids/txt_ids/txt/vec) are seed-independent and come from
     // prepare, so no per-seed copies of the embeddings are made.

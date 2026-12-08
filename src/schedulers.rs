@@ -82,6 +82,129 @@ fn timestep_index(timesteps: &[usize], timestep: usize) -> candle_core::Result<u
         .ok_or_else(|| candle_core::Error::Msg(format!("timestep {timestep} not in schedule")))
 }
 
+// Linear interpolation matching the reference scheduler's `interp`: piecewise
+// linear over the sigma table, evaluated at the integer training timesteps.
+fn linear_interp(xs: &[f64], xp: &[f64], fp: &[f64]) -> Vec<f64> {
+    xs.iter()
+        .map(|&x| {
+            let hi = xp.partition_point(|&p| p <= x).min(xp.len() - 1);
+            if hi == 0 {
+                return fp[0];
+            }
+            let lo = hi - 1;
+            let t = (x - xp[lo]) / (xp[hi] - xp[lo]);
+            fp[lo] + t * (fp[hi] - fp[lo])
+        })
+        .collect()
+}
+
+/// Builds the leading-spaced Euler ancestral schedule used by `euler-a`:
+/// sigmas interpolated from the 1000-step scaled-linear table at the leading
+/// training timesteps, plus the initial noise sigma of the reference scheduler.
+fn build_euler_a_schedule(n_steps: usize) -> (Vec<f64>, Vec<usize>, f64) {
+    const TRAIN_STEPS: usize = 1000;
+    const STEPS_OFFSET: usize = 1;
+
+    let (all_sigmas, _, _) = build_sdxl_sigmas(n_steps);
+    let step_ratio = TRAIN_STEPS / n_steps;
+    let timesteps: Vec<usize> = (0..n_steps)
+        .map(|s| s * step_ratio + STEPS_OFFSET)
+        .rev()
+        .collect();
+    let xs: Vec<f64> = timesteps.iter().map(|&t| t as f64).collect();
+    let xp: Vec<f64> = (0..all_sigmas.len()).map(|i| i as f64).collect();
+    let mut sigmas = linear_interp(&xs, &xp, &all_sigmas);
+    sigmas.push(0.0);
+    let sigma_max = sigmas.iter().copied().fold(0.0f64, f64::max);
+    (sigmas, timesteps, (sigma_max * sigma_max + 1.0).sqrt())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Euler ancestral (non-Karras)
+//
+// The reference implementation lives in the sampling library, but its step
+// draws noise from the device generator, which cannot be seeded on the CPU.
+// This is the same math with host-seeded step noise.
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub struct EulerAScheduler {
+    sigmas: Vec<f64>,
+    timesteps: Vec<usize>,
+    init_noise_sigma: f64,
+    seed: u64,
+    step_count: u64,
+}
+
+impl EulerAScheduler {
+    pub fn new(n_steps: usize, seed: u64) -> Result<Self> {
+        let (sigmas, timesteps, init_noise_sigma) = build_euler_a_schedule(n_steps);
+        Ok(Self {
+            sigmas,
+            timesteps,
+            init_noise_sigma,
+            seed,
+            step_count: 0,
+        })
+    }
+}
+
+impl Scheduler for EulerAScheduler {
+    fn timesteps(&self) -> &[usize] {
+        &self.timesteps
+    }
+
+    fn init_noise_sigma(&self) -> f64 {
+        self.init_noise_sigma
+    }
+
+    fn scale_model_input(&self, sample: Tensor, timestep: usize) -> candle_core::Result<Tensor> {
+        let i = timestep_index(&self.timesteps, timestep)?;
+        sample / (self.sigmas[i] * self.sigmas[i] + 1.0).sqrt()
+    }
+
+    fn step(
+        &mut self,
+        model_output: &Tensor,
+        timestep: usize,
+        sample: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        let i = timestep_index(&self.timesteps, timestep)?;
+        let sigma_from = self.sigmas[i];
+        let sigma_to = self.sigmas[i + 1];
+
+        // Predicted denoised sample (epsilon prediction).
+        let pred_x0 = (sample - (model_output * sigma_from)?)?;
+
+        // Stochastic split: sigma_up^2 + sigma_down^2 = sigma_to^2.
+        let sigma_up = (sigma_to * sigma_to * (sigma_from * sigma_from - sigma_to * sigma_to)
+            / (sigma_from * sigma_from))
+            .sqrt();
+        let sigma_down = (sigma_to * sigma_to - sigma_up * sigma_up).sqrt();
+
+        let derivative = ((sample - pred_x0)? / sigma_from)?;
+        let prev_sample = (sample + (derivative * (sigma_down - sigma_from))?)?;
+        let dims = prev_sample.dims().to_vec();
+        let noise = crate::noise::randn(
+            crate::noise::derive_seed(self.seed, self.step_count as usize),
+            &dims,
+            prev_sample.device(),
+        )?
+        .to_dtype(prev_sample.dtype())?;
+        self.step_count += 1;
+        prev_sample + (noise * sigma_up)?
+    }
+
+    fn add_noise(
+        &self,
+        original: &Tensor,
+        noise: Tensor,
+        timestep: usize,
+    ) -> candle_core::Result<Tensor> {
+        let i = timestep_index(&self.timesteps, timestep)?;
+        original + (noise * self.sigmas[i])?
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Karras sigma schedule wrapped around EulerA steps
 // ─────────────────────────────────────────────────────────────────────────────
@@ -90,10 +213,12 @@ pub struct KarrasEulerAScheduler {
     sigmas: Vec<f64>,
     timesteps: Vec<usize>,
     init_noise_sigma: f64,
+    seed: u64,
+    step_count: u64,
 }
 
 impl KarrasEulerAScheduler {
-    pub fn new(n_steps: usize) -> Result<Self> {
+    pub fn new(n_steps: usize, seed: u64) -> Result<Self> {
         let (all_sigmas, sigma_max, sigma_min) = build_sdxl_sigmas(n_steps);
         let (sigmas, timesteps) = build_karras_schedule(n_steps, &all_sigmas, sigma_max, sigma_min);
         let init_noise_sigma = (sigma_max * sigma_max + 1.0).sqrt();
@@ -101,6 +226,8 @@ impl KarrasEulerAScheduler {
             sigmas,
             timesteps,
             init_noise_sigma,
+            seed,
+            step_count: 0,
         })
     }
 }
@@ -140,7 +267,14 @@ impl Scheduler for KarrasEulerAScheduler {
 
         let derivative = ((sample - pred_x0)? / sigma_from)?;
         let prev_sample = (sample + (derivative * (sigma_down - sigma_from))?)?;
-        let noise = prev_sample.randn_like(0.0, 1.0)?;
+        let dims = prev_sample.dims().to_vec();
+        let noise = crate::noise::randn(
+            crate::noise::derive_seed(self.seed, self.step_count as usize),
+            &dims,
+            prev_sample.device(),
+        )?
+        .to_dtype(prev_sample.dtype())?;
+        self.step_count += 1;
         prev_sample + (noise * sigma_up)?
     }
 
@@ -251,6 +385,7 @@ impl Scheduler for Dpm2mKarrasScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::{DType, Device};
 
     #[test]
     fn single_step_does_not_panic() {
@@ -317,5 +452,95 @@ mod tests {
         assert_eq!(sigma_to_t(2.5, &grid), 2); // tie goes to the lower index
         assert_eq!(sigma_to_t(99.0, &grid), 3);
         assert_eq!(sigma_to_t(-99.0, &grid), 0);
+    }
+
+    #[test]
+    fn euler_a_matches_reference_schedule() {
+        use candle_transformers::models::stable_diffusion::euler_ancestral_discrete::{
+            EulerAncestralDiscreteScheduler, EulerAncestralDiscreteSchedulerConfig,
+        };
+        use candle_transformers::models::stable_diffusion::schedulers::PredictionType;
+
+        for n_steps in [1usize, 2, 4, 20] {
+            let ours = EulerAScheduler::new(n_steps, 7).expect("scheduler");
+            let reference = EulerAncestralDiscreteScheduler::new(
+                n_steps,
+                EulerAncestralDiscreteSchedulerConfig {
+                    prediction_type: PredictionType::Epsilon,
+                    ..Default::default()
+                },
+            )
+            .expect("reference scheduler");
+
+            assert_eq!(ours.timesteps(), reference.timesteps(), "n_steps={n_steps}");
+            assert!(
+                (ours.init_noise_sigma() - reference.init_noise_sigma()).abs() < 1e-9,
+                "n_steps={n_steps}"
+            );
+
+            // scale_model_input is sample / sqrt(sigma^2 + 1); comparing it at
+            // every step verifies the interpolated sigma table.
+            for &t in ours.timesteps().to_vec().iter() {
+                let sample = Tensor::ones((1, 1, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
+                let a = ours
+                    .scale_model_input(sample.clone(), t)
+                    .expect("scale ours");
+                let b = reference
+                    .scale_model_input(sample, t)
+                    .expect("scale reference");
+                assert_eq!(
+                    a.flatten_all()
+                        .expect("flat")
+                        .to_vec1::<f32>()
+                        .expect("vec"),
+                    b.flatten_all()
+                        .expect("flat")
+                        .to_vec1::<f32>()
+                        .expect("vec"),
+                    "n_steps={n_steps} timestep={t}"
+                );
+            }
+        }
+    }
+
+    fn run_steps(mut scheduler: Box<dyn Scheduler>, sample: &Tensor) -> Vec<f32> {
+        let zeros = Tensor::zeros_like(sample).expect("zeros");
+        let mut cur = sample.clone();
+        for &t in scheduler.timesteps().to_vec().iter() {
+            cur = scheduler.step(&zeros, t, &cur).expect("step");
+        }
+        cur.flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec")
+    }
+
+    #[test]
+    fn ancestral_samplers_are_seeded() {
+        let sample = Tensor::ones((1, 4, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
+
+        let euler = |seed: u64| {
+            let s = EulerAScheduler::new(4, seed).expect("scheduler");
+            run_steps(Box::new(s), &sample)
+        };
+        assert_eq!(euler(7), euler(7), "same seed must reproduce every step");
+        assert_ne!(euler(7), euler(8), "different seeds must differ");
+
+        let karras = |seed: u64| {
+            let s = KarrasEulerAScheduler::new(4, seed).expect("scheduler");
+            run_steps(Box::new(s), &sample)
+        };
+        assert_eq!(karras(7), karras(7));
+        assert_ne!(karras(7), karras(8));
+    }
+
+    #[test]
+    fn dpm2m_steps_are_deterministic() {
+        let sample = Tensor::ones((1, 4, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
+        let run = || {
+            let s = Dpm2mKarrasScheduler::new(4).expect("scheduler");
+            run_steps(Box::new(s), &sample)
+        };
+        assert_eq!(run(), run());
     }
 }

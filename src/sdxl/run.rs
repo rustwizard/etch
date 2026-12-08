@@ -1,18 +1,11 @@
 use crate::cache::{CacheKey, EmbeddingCache};
 use crate::cli::{Args, SamplerType};
-use crate::schedulers::{Dpm2mKarrasScheduler, KarrasEulerAScheduler};
+use crate::schedulers::{Dpm2mKarrasScheduler, EulerAScheduler, KarrasEulerAScheduler};
 use crate::{image, lora};
 use anyhow::{Error as E, Result};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::stable_diffusion::{
-    self,
-    euler_ancestral_discrete::{
-        EulerAncestralDiscreteScheduler, EulerAncestralDiscreteSchedulerConfig,
-    },
-    schedulers::{PredictionType, Scheduler},
-    unet_2d,
-};
+use candle_transformers::models::stable_diffusion::{self, schedulers::Scheduler, unet_2d};
 use std::collections::HashMap;
 use tokenizers::Tokenizer;
 use tracing::info;
@@ -54,14 +47,6 @@ impl crate::pipeline::Pipeline for SdxlPipeline {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("SDXL pipeline not prepared"))?;
         generate_sdxl(p, args)
-    }
-
-    fn noise_device(&self) -> &Device {
-        &self
-            .prepared
-            .as_ref()
-            .expect("SDXL pipeline prepared before noise_device")
-            .device
     }
 }
 
@@ -384,24 +369,18 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 }
 
 fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
+    let seed = args
+        .seed
+        .ok_or_else(|| anyhow::anyhow!("seed set before generate"))?;
     let mut scheduler: Box<dyn Scheduler> = match p.scheduler_type {
-        SamplerType::EulerA => Box::new(EulerAncestralDiscreteScheduler::new(
-            p.n_steps,
-            EulerAncestralDiscreteSchedulerConfig {
-                prediction_type: PredictionType::Epsilon,
-                ..Default::default()
-            },
-        )?),
-        SamplerType::EulerAKarras => Box::new(KarrasEulerAScheduler::new(p.n_steps)?),
+        SamplerType::EulerA => Box::new(EulerAScheduler::new(p.n_steps, seed)?),
+        SamplerType::EulerAKarras => Box::new(KarrasEulerAScheduler::new(p.n_steps, seed)?),
         SamplerType::Dpm2mKarras => Box::new(Dpm2mKarrasScheduler::new(p.n_steps)?),
     };
 
-    let mut latents = (Tensor::randn(
-        0f32,
-        1f32,
-        (1usize, 4usize, p.height / 8, p.width / 8),
-        &p.device,
-    )? * scheduler.init_noise_sigma())?
+    // Host-generated noise keeps `--seed` reproducible on every backend.
+    let mut latents = (crate::noise::randn(seed, &[1, 4, p.height / 8, p.width / 8], &p.device)?
+        * scheduler.init_noise_sigma())?
     .to_dtype(p.dtype)?;
 
     let timesteps = scheduler.timesteps().to_vec();

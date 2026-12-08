@@ -42,19 +42,29 @@ F32 for the quantized path regardless of `--dtype`, and the VAE SHALL always dec
 - **THEN** weights are loaded in F16 and the VAE still decodes in F32
 
 ### Requirement: Seed application and reproducibility
-Each seed SHALL be applied to the device that generates the random noise before that
-seed's image is produced. Because the CPU random number generator cannot be seeded, a run
-whose noise device is the CPU SHALL log one clear warning that results are not reproducible,
-and SHALL still generate images. A failure to apply a seed SHALL be a warning, not a fatal
-error.
+The seed SHALL determine every random tensor a run produces: the initial latent and any
+noise added by a stochastic sampler. Random values SHALL be generated on the host from the
+seed and, for sampler noise, from the seed plus the step index, then moved to the compute
+device, so the device random number generator is never used. Noise SHALL be identical for a
+given seed regardless of backend; same seed, backend and dtype SHALL reproduce images.
 
 #### Scenario: GPU reproducibility
 - **WHEN** the same prompt and seed run twice on a GPU backend with non-GGUF weights
 - **THEN** both runs produce identical images
 
 #### Scenario: CPU or GGUF run
-- **WHEN** the noise is generated on the CPU, including all GGUF FLUX runs
-- **THEN** the run warns that seeding is not possible on the CPU and still emits images
+- **WHEN** the same prompt and seed run twice with `--cpu`, including `schnell-gguf` and
+  `dev-gguf` runs
+- **THEN** both runs produce identical images, with no warning about an unseedable device
+  generator
+
+#### Scenario: Same seed, different backends
+- **WHEN** the same seed is used on the CPU and on a GPU backend
+- **THEN** the noise tensors are identical and only arithmetic precision differs
+
+#### Scenario: Different seeds
+- **WHEN** two runs use different seeds
+- **THEN** the initial latent and the sampler noise differ
 
 ### Requirement: Graceful interrupt
 Installing a Ctrl-C handler SHOULD succeed; if it does not, the run SHALL log a warning and
