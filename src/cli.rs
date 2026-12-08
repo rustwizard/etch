@@ -111,6 +111,11 @@ pub struct Args {
     /// Used only when --vae-tile-size is set.
     #[arg(long, default_value_t = 8)]
     pub vae_tile_overlap: usize,
+
+    /// Skip the text-embedding disk cache for this run: recompute embeddings
+    /// and neither read nor write `~/.cache/etch/embeddings`.
+    #[arg(long)]
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
@@ -575,6 +580,12 @@ mod tests {
     }
 
     #[test]
+    fn no_cache_flag_is_off_by_default() {
+        assert!(!args_from(&[]).no_cache);
+        assert!(args_from(&["--no-cache"]).no_cache);
+    }
+
+    #[test]
     fn dimension_validation() {
         assert!(validate_dimensions(768, 1360, 16).is_ok());
         assert!(validate_dimensions(768, 1024, 8).is_ok());
@@ -666,6 +677,7 @@ mod tests {
         "--lora-scale default=[1] values=[]",
         "--model default=[schnell] values=[schnell,dev,schnell-gguf,dev-gguf,araminta]",
         "--n-steps default=[] values=[]",
+        "--no-cache default=[] values=[true,false]",
         "--output default=[] values=[]",
         "--prompt default=[A rusty robot walking on a beach] values=[]",
         "--quantization default=[q8] values=[q8,q4]",

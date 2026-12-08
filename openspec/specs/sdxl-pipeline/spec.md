@@ -133,15 +133,17 @@ with an error that names the offending tensor.
 
 ### Requirement: Denoising and image output
 SDXL SHALL sample latents of shape 1×4×(height/8)×(width/8) scaled by the sampler's
-initial noise sigma, report progress per step, and decode with a VAE that runs in F32
-after dividing the latent by the VAE scale factor. Decode MAY be offloaded with `--vae-cpu`
-and MAY be tiled with `--vae-tile-size` / `--vae-tile-overlap`. The decoded image SHALL be
-mapped to the displayable range and written to the derived output path.
+initial noise sigma, report progress per step, and decode with an F32 VAE after dividing
+the latent by the VAE scale factor. Decode MAY run on the CPU (`--vae-cpu`) and MAY be
+tiled (`--vae-tile-size` / `--vae-tile-overlap`) with feathered blending so borders are
+not darkened. The image SHALL be mapped to the displayable range and written to the
+derived output path.
 
 #### Scenario: Tiled decode
 - **WHEN** `etch --model araminta --width 1536 --height 1536 --vae-tile-size 64` runs
-- **THEN** the latent is decoded in overlapping tiles and blended into one image with no
-  seam or brightness step
+- **THEN** the latent is decoded in overlapping tiles, blended with feathered weights so no
+  border is darkened, and the result may show residual boundary differences that a larger
+  overlap reduces
 
 ### Requirement: Interruptible denoising
 The SDXL denoising loop SHALL check for a requested interrupt at each step boundary and

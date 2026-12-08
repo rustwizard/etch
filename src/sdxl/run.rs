@@ -10,6 +10,74 @@ use std::collections::HashMap;
 use tokenizers::Tokenizer;
 use tracing::info;
 
+/// Build the embedding cache key. Called only when the cache is enabled: the
+/// LoRA and `--local-model` digests hash entire weight files, which would be
+/// pure overhead on a `--no-cache` run.
+fn embedding_cache_key(args: &Args, dtype: DType, use_guide_scale: bool) -> Result<CacheKey> {
+    // Embeddings depend on the LoRA file contents, not just its path: a
+    // file replaced at the same path must not reuse stale embeddings.
+    let lora_key = if let Some(p) = &args.lora {
+        let digest = crate::cache::file_digest(std::path::Path::new(p))
+            .map_err(|e| E::msg(format!("failed to hash LoRA file {p}: {e}")))?;
+        Some(format!("{digest}-{}", args.lora_scale))
+    } else {
+        None
+    };
+    // Embeddings depend on the tokenizer and text encoder files inside a
+    // local model directory, not on the directory path: hash exactly the
+    // files that feed the embeddings so replacing any of them (at the
+    // same path) invalidates the cache. UNet/VAE weights do not affect
+    // embeddings and are deliberately excluded.
+    let local_key = if let Some(dir) = &args.local_model {
+        const EMBEDDING_FILES: [&str; 4] = [
+            "tokenizer/tokenizer.json",
+            "tokenizer_2/tokenizer.json",
+            "text_encoder/model.safetensors",
+            "text_encoder_2/model.safetensors",
+        ];
+        let mut digests = Vec::with_capacity(EMBEDDING_FILES.len());
+        for rel in EMBEDDING_FILES {
+            let path = std::path::Path::new(dir).join(rel);
+            let digest = crate::cache::file_digest(&path)
+                .map_err(|e| E::msg(format!("failed to hash {rel} in --local-model: {e}")))?;
+            digests.push(digest);
+        }
+        Some(digests.join("-"))
+    } else {
+        None
+    };
+    let clip_skip_key = if args.clip_skip > 1 {
+        Some(format!("cs{}", args.clip_skip))
+    } else {
+        None
+    };
+    // Embeddings differ by CFG batch layout (uncond+cond vs cond-only) and by
+    // compute dtype; both must be part of the key or cached tensors from a
+    // different configuration collide (e.g. batch-1 emb fed to a batch-2 run).
+    let cfg_key = if use_guide_scale { "cfg2" } else { "cfg1" };
+    let dtype_key = format!("{dtype:?}");
+    let parts: Vec<&str> = {
+        let mut v: Vec<&str> = vec![
+            "sdxl",
+            &args.prompt,
+            &args.uncond_prompt,
+            cfg_key,
+            &dtype_key,
+        ];
+        if let Some(ref lk) = local_key {
+            v.push(lk);
+        }
+        if let Some(ref lk) = lora_key {
+            v.push(lk);
+        }
+        if let Some(ref cs) = clip_skip_key {
+            v.push(cs);
+        }
+        v
+    };
+    Ok(CacheKey::from_parts(&parts))
+}
+
 use super::clip::{ClipEmbedCtx, sdxl_clip_emb};
 use super::config;
 
@@ -137,78 +205,27 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     // Build embeddings from both encoders and cat along hidden dim
     let text_embeddings = {
-        let cache = EmbeddingCache::new(EmbeddingCache::default_dir());
-        // Embeddings depend on the LoRA file contents, not just its path: a
-        // file replaced at the same path must not reuse stale embeddings.
-        let lora_key = if let Some(p) = &args.lora {
-            let digest = crate::cache::file_digest(std::path::Path::new(p))
-                .map_err(|e| E::msg(format!("failed to hash LoRA file {p}: {e}")))?;
-            Some(format!("{digest}-{}", args.lora_scale))
+        let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
+        if cache.is_none() {
+            info!("Embedding cache disabled by --no-cache");
+        }
+        let cache_key = if cache.is_some() {
+            Some(embedding_cache_key(args, dtype, use_guide_scale)?)
         } else {
             None
         };
-        // Embeddings depend on the tokenizer and text encoder files inside a
-        // local model directory, not on the directory path: hash exactly the
-        // files that feed the embeddings so replacing any of them (at the
-        // same path) invalidates the cache. UNet/VAE weights do not affect
-        // embeddings and are deliberately excluded.
-        let local_key = if let Some(dir) = &args.local_model {
-            const EMBEDDING_FILES: [&str; 4] = [
-                "tokenizer/tokenizer.json",
-                "tokenizer_2/tokenizer.json",
-                "text_encoder/model.safetensors",
-                "text_encoder_2/model.safetensors",
-            ];
-            let mut digests = Vec::with_capacity(EMBEDDING_FILES.len());
-            for rel in EMBEDDING_FILES {
-                let path = std::path::Path::new(dir).join(rel);
-                let digest = crate::cache::file_digest(&path)
-                    .map_err(|e| E::msg(format!("failed to hash {rel} in --local-model: {e}")))?;
-                digests.push(digest);
-            }
-            Some(digests.join("-"))
-        } else {
-            None
-        };
-        let clip_skip_key = if args.clip_skip > 1 {
-            Some(format!("cs{}", args.clip_skip))
-        } else {
-            None
-        };
-        // Embeddings differ by CFG batch layout (uncond+cond vs cond-only) and by
-        // compute dtype; both must be part of the key or cached tensors from a
-        // different configuration collide (e.g. batch-1 emb fed to a batch-2 run).
-        let cfg_key = if use_guide_scale { "cfg2" } else { "cfg1" };
-        let dtype_key = format!("{dtype:?}");
-        let parts: Vec<&str> = {
-            let mut v: Vec<&str> = vec![
-                "sdxl",
-                &args.prompt,
-                &args.uncond_prompt,
-                cfg_key,
-                &dtype_key,
-            ];
-            if let Some(ref lk) = local_key {
-                v.push(lk);
-            }
-            if let Some(ref lk) = lora_key {
-                v.push(lk);
-            }
-            if let Some(ref cs) = clip_skip_key {
-                v.push(cs);
-            }
-            v
-        };
-        let cache_key = CacheKey::from_parts(&parts);
 
         // A missing entry is a silent miss; an unreadable or incomplete entry
         // gets a warning with the reason and is recomputed (and overwritten).
-        let cached = match cache.get(&cache_key, &["emb1", "emb2"], device) {
-            Ok(cached) => cached,
-            Err(e) => {
-                tracing::warn!("Ignoring unreadable embedding cache, recomputing: {e:#}");
-                None
-            }
+        let cached = match (&cache, &cache_key) {
+            (Some(cache), Some(key)) => match cache.get(key, &["emb1", "emb2"], device) {
+                Ok(cached) => cached,
+                Err(e) => {
+                    tracing::warn!("Ignoring unreadable embedding cache, recomputing: {e:#}");
+                    None
+                }
+            },
+            _ => None,
         };
         let (emb1, emb2) = if let Some(mut cached) = cached {
             info!("Using cached embeddings for prompt");
@@ -269,7 +286,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
             let mut save_map = HashMap::new();
             save_map.insert("emb1".to_string(), emb1.to_device(&Device::Cpu)?);
             save_map.insert("emb2".to_string(), emb2.to_device(&Device::Cpu)?);
-            if let Err(e) = cache.set(&cache_key, &save_map) {
+            if let Some((cache, key)) = cache.as_ref().zip(cache_key.as_ref())
+                && let Err(e) = cache.set(key, &save_map)
+            {
                 tracing::warn!("Failed to save embedding cache: {e}");
             }
             (emb1, emb2)

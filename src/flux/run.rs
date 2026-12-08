@@ -84,7 +84,10 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         api.repo(hf_hub::Repo::model(name.to_string()))
     };
 
-    let cache = EmbeddingCache::new(EmbeddingCache::default_dir());
+    let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
+    if cache.is_none() {
+        info!("Embedding cache disabled by --no-cache");
+    }
     // dtype affects the cached embedding layout (bf16 vs f32); include it so a
     // run with a different --dtype does not reuse mismatched tensors.
     let dtype_key = format!("{dtype:?}");
@@ -97,12 +100,15 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
 
     // A missing entry is a silent miss; an unreadable or incomplete entry
     // gets a warning with the reason and is recomputed (and overwritten).
-    let cached = match cache.get(&cache_key, &["t5_emb", "clip_emb"], &flux_device) {
-        Ok(cached) => cached,
-        Err(e) => {
-            tracing::warn!("Ignoring unreadable embedding cache, recomputing: {e:#}");
-            None
-        }
+    let cached = match cache.as_ref() {
+        None => None,
+        Some(cache) => match cache.get(&cache_key, &["t5_emb", "clip_emb"], &flux_device) {
+            Ok(cached) => cached,
+            Err(e) => {
+                tracing::warn!("Ignoring unreadable embedding cache, recomputing: {e:#}");
+                None
+            }
+        },
     };
     let (t5_emb, clip_emb) = if let Some(mut cached) = cached {
         info!("Using cached embeddings for prompt");
@@ -115,7 +121,9 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         let mut save_map = HashMap::new();
         save_map.insert("t5_emb".to_string(), t5_emb.to_device(&Device::Cpu)?);
         save_map.insert("clip_emb".to_string(), clip_emb.to_device(&Device::Cpu)?);
-        if let Err(e) = cache.set(&cache_key, &save_map) {
+        if let Some(cache) = cache.as_ref()
+            && let Err(e) = cache.set(&cache_key, &save_map)
+        {
             tracing::warn!("Failed to save embedding cache: {e}");
         }
         (t5_emb, clip_emb)

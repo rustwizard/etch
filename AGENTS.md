@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-69 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+70 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -261,6 +261,7 @@ Defined in `src/cli.rs` (clap derive). Key flags:
 | `--sequential-te` | — | Load text encoders sequentially (FLUX: T5 then CLIP, saves ~9 GB peak VRAM; SDXL: CLIP-1 then CLIP-2) |
 | `--vae-tile-size` | `0` (disabled) | Tile size in latent px for tiled VAE decode (0 = disabled). Recommended: 64 (SDXL), 128 (FLUX) |
 | `--vae-tile-overlap` | `8` | Overlap between VAE tiles in latent pixels |
+| `--no-cache` | — | Skip the text-embedding disk cache for this run (no read, no write) |
 
 ## Spec-driven changes (OpenSpec)
 
@@ -306,9 +307,9 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 - **Batch mode keeps weights resident** — `prepare` loads DiT/UNet **and** VAE once; the denoiser stays in memory during VAE decode (tradeoff for fast batch runs). Mitigations on tight memory: `--vae-cpu`, `--vae-tile-size`, GGUF models.
 - **Ctrl-C** — first press stops gracefully at the next denoising step / seed boundary (exit code 130, progress bar cleared, no failure log entry); second press exits immediately. Long phases without checkpoints (model load, VAE decode) only respond to the second press.
 - **VAE CPU offload** — `--vae-cpu` avoids Metal pool growth / CUDA OOM from VAE intermediate activations; decode is slower (~10–30s for 1024×1024).
-- **Embedding cache** — repeated runs with the same prompt skip T5/CLIP loading by caching embeddings to `~/.cache/etch/embeddings/`. Cache keys are length-prefixed and versioned (`KEY_FORMAT_VERSION` in `src/cache.rs`) so part sequences can never collide. The key includes prompt, model type, compute dtype, and for SDXL also SHA-256 digests of the LoRA file contents (plus scale) and, for `--local-model`, of the four embedding-relevant files (`tokenizer/tokenizer.json`, `tokenizer_2/tokenizer.json`, both `text_encoder*/model.safetensors` — hashing a few GB once per run), clip_skip, and the CFG batch layout (`cfg1`/`cfg2` — embeddings are batch-2 when `--guidance-scale > 1`). Anything that changes embedding shape or dtype **must** be added to the key or cached tensors will collide across configurations. Cache is saved in safetensors format; writes go to a unique temp file in the same directory followed by an atomic rename, so a crash cannot leave a truncated entry. Reads distinguish a silent miss (`Ok(None)`) from an unreadable/incomplete entry (`Err` with the reason) — the pipelines warn and recompute on `Err`, which also overwrites the bad entry.
+- **Embedding cache** — repeated runs with the same prompt skip T5/CLIP loading by caching embeddings to `~/.cache/etch/embeddings/`. Cache keys are length-prefixed and versioned (`KEY_FORMAT_VERSION` in `src/cache.rs`) so part sequences can never collide. The key includes prompt, model type, compute dtype, and for SDXL also SHA-256 digests of the LoRA file contents (plus scale) and, for `--local-model`, of the four embedding-relevant files (`tokenizer/tokenizer.json`, `tokenizer_2/tokenizer.json`, both `text_encoder*/model.safetensors` — hashing a few GB once per run), clip_skip, and the CFG batch layout (`cfg1`/`cfg2` — embeddings are batch-2 when `--guidance-scale > 1`). Anything that changes embedding shape or dtype **must** be added to the key or cached tensors will collide across configurations. `--no-cache` disables the cache for a run: embeddings are recomputed, nothing is written, and the `--lora`/`--local-model` file digests are skipped because they only exist to key the cache. Cache is saved in safetensors format; writes go to a unique temp file in the same directory followed by an atomic rename, so a crash cannot leave a truncated entry. Reads distinguish a silent miss (`Ok(None)`) from an unreadable/incomplete entry (`Err` with the reason) — the pipelines warn and recompute on `Err`, which also overwrites the bad entry.
 - **`--sequential-te`** — loads text encoders sequentially instead of in parallel (applies to both pipelines). In FLUX, peak VRAM during text encoding drops from ~11 GB to ~1.5 GB; in SDXL, only one of CLIP-1/CLIP-2 is resident at a time. Slightly slower startup (~2–4s).
-- **Tiled VAE decode** — splits latent into overlapping tiles before VAE decode. Prevents OOM on high-res images (1536×1536+). Adds 10–50% decode overhead depending on resolution. Use `--vae-tile-size 64` (SDXL) or `128` (FLUX).
+- **Tiled VAE decode** — splits latent into overlapping tiles before VAE decode. Prevents OOM on high-res images (1536×1536+). Adds 10–50% decode overhead depending on resolution. Use `--vae-tile-size 64` (SDXL) or `128` (FLUX). Tiles are blended with feathered weights so borders are not darkened, but each tile is decoded without its neighbours' context: residual boundary differences are possible and shrink with a larger `--vae-tile-overlap`.
 
 ## Security considerations
 
