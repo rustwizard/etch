@@ -12,6 +12,12 @@
   the `ApiError`, 401 and wrapped-401 produce the auth hint, transport produces the
   network hint, and an `IoError` gets no hint.
 
+- [x] 1.3 Build the client via `hub::client()` (`ApiBuilder::from_env` + explicit
+  `HF_TOKEN`) and use it in both pipelines, so the endpoint/token hints actually work.
+- [x] 1.4 Add `tests/hub_endpoint.rs`: a local HTTP endpoint must receive the
+  repository/file URL and the `Authorization: Bearer` header, and the CLI must fail with
+  the contextualized error.
+
 ## 2. Call sites
 
 - [x] 2.1 Update the nine `crate::hub::fetch` calls in `src/flux/run.rs` to pass their

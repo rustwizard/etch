@@ -119,8 +119,12 @@
 
 - [x] **Контекст ошибок HuggingFace Hub** — PR #49.
   `hub::fetch` принимает `repo_id` явно и оборачивает ошибку Hub контекстом
-  `failed to fetch '<file>' from '<repo>'`, сохраняя исходную ошибку в cause-цепочке
-  (она же попадает в failure-запись `log.jsonl`). Для 401/403 добавляется подсказка
+  `failed to fetch '<file>' from '<repo>'`, сохраняя исходную ошибку в cause-цепочке.
+  Загрузка весов идёт в фатальном `prepare()` до per-seed цикла, поэтому в `log.jsonl`
+  failure-записи нет — сообщение видно в выводе процесса. Клиент строится через
+  `hub::client()` (`ApiBuilder::from_env` + явный `HF_TOKEN`), так что `HF_ENDPOINT`
+  и `HF_TOKEN` из подсказок действительно работают; это проверяет интеграционный тест
+  `tests/hub_endpoint.rs` с локальным endpoint'ом. Для 401/403 добавляется подсказка
   про gated/private репозиторий и `HF_TOKEN`/`huggingface-cli login`, для
   `ureq::Error::Transport` — про сеть/прокси/`HF_ENDPOINT`; классификация рекурсивно
   проходит через `ApiError::TooManyRetries`. Чтобы матчить enum статуса, а не строки,

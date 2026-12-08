@@ -9,6 +9,24 @@ const AUTH_HINT: &str =
 /// Appended to fetch errors caused by a transport (connectivity) failure.
 const NETWORK_HINT: &str = "network failure — check connectivity, proxy settings or HF_ENDPOINT";
 
+/// Builds the Hub client honouring `HF_ENDPOINT` and `HF_TOKEN`.
+///
+/// `hf_hub::api::sync::Api::new()` ignores both variables: it always talks to
+/// `https://huggingface.co` and only reads the token file written by
+/// `huggingface-cli login`. Building through `ApiBuilder::from_env` picks up
+/// `HF_ENDPOINT` (and `HF_HOME`), and `HF_TOKEN` is passed explicitly because
+/// this hf-hub version does not read it.
+pub fn client() -> Result<hf_hub::api::sync::Api> {
+    use hf_hub::api::sync::ApiBuilder;
+
+    let builder = ApiBuilder::from_env();
+    let builder = match std::env::var("HF_TOKEN") {
+        Ok(token) if !token.trim().is_empty() => builder.with_token(Some(token.trim().to_string())),
+        _ => builder,
+    };
+    Ok(builder.build()?)
+}
+
 /// Wraps `repo.get(filename)` with an info log so the user sees what's being
 /// fetched. On first run this coincides with an actual download; on subsequent
 /// runs files are returned instantly from the local HF cache.
@@ -62,7 +80,6 @@ pub fn log_model_size(path: &std::path::Path, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error as _;
 
     fn context_for(err: ApiError) -> anyhow::Error {
         contextualize(err, "black-forest-labs/FLUX.1-dev", "ae.safetensors")

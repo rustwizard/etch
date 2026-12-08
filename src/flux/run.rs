@@ -64,7 +64,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         height / 8,
         width / 8,
     )?;
-    let api = hf_hub::api::sync::Api::new()?;
+    let api = crate::hub::client()?;
 
     // GGUF weights live in CPU RAM; run the entire DiT on CPU to avoid device
     // mismatches (layer norms, biases all come from the CPU VarBuilder) and to
@@ -333,7 +333,7 @@ fn load_and_encode_t5(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
-    let api = hf_hub::api::sync::Api::new()?;
+    let api = crate::hub::client()?;
     let t5_repo_id = "mcmonkey/google_t5-v1_1-xxl_encoderonly";
     let repo = api.model(t5_repo_id.to_string());
     let t5_path = crate::hub::fetch(t5_repo_id, &repo, "model.safetensors")?;
@@ -393,7 +393,7 @@ fn load_and_encode_clip(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
-    let api = hf_hub::api::sync::Api::new()?;
+    let api = crate::hub::client()?;
     let clip_repo_id = "openai/clip-vit-large-patch14";
     let repo = api.repo(hf_hub::Repo::model(clip_repo_id.to_string()));
     let clip_path = crate::hub::fetch(clip_repo_id, &repo, "model.safetensors")?;

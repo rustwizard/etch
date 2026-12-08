@@ -148,7 +148,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     );
     let use_guide_scale = guidance_scale > 1.0;
 
-    let api = hf_hub::api::sync::Api::new()?;
+    let api = crate::hub::client()?;
 
     // Resolve a model-relative path: local dir or HuggingFace
     let model_repo_id = "John6666/the-araminta-experiment-fv5-sdxl";

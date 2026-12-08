@@ -53,11 +53,25 @@ Alternatives considered:
 - Skip classification and always print a combined hint. Rejected: the item asks for the
   auth hint on 401/403 specifically, and a network hint on a 404 is noise.
 
+### Decision: Build the client with `ApiBuilder::from_env()` and pass `HF_TOKEN`
+
+`hf_hub::api::sync::Api::new()` hard-codes `https://huggingface.co` and reads only the
+token file written by `huggingface-cli login`, so hints pointing at `HF_ENDPOINT`/`HF_TOKEN`
+would describe knobs the process ignores. `hub::client()` therefore builds the client from
+`ApiBuilder::from_env()` (honours `HF_ENDPOINT`, `HF_HOME`) and calls `with_token` with a
+non-empty `HF_TOKEN`. `tests/hub_endpoint.rs` points the binary at a local HTTP endpoint and
+asserts the request URL and `Authorization: Bearer` header, keeping the hints honest.
+
+Alternatives considered:
+- Leave `Api::new()` and drop `HF_ENDPOINT`/`HF_TOKEN` from the hints. Rejected: the item
+  explicitly names `HF_TOKEN`, and the endpoint hint is the standard mirror escape hatch.
+
 ### Decision: Context via `anyhow`, hint appended to the context line
 
 `anyhow::Error::new(err).context(format!("failed to fetch '{file}' from '{repo}'{hint}"))`
-preserves the original `ApiError` as the source, so `{e:#}` prints the whole chain and the
-failure record in `log.jsonl` keeps both layers. The hint lives on the context line so a
+preserves the original `ApiError` as the source, so `{e:#}` prints the whole chain. Weight
+loading runs in the fatal `prepare()` before the per-seed loop, so the message reaches the
+terminal instead of a `log.jsonl` failure entry. The hint lives on the context line so a
 single-line message already contains the remediation; the hint text is chosen by:
 
 - 401/403 (recursively through `TooManyRetries`): gated/private repository → set

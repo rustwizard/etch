@@ -50,3 +50,17 @@ to the repository/file context.
 - **WHEN** a fetch fails for a reason that is neither a credential nor a transport error
 - **THEN** the error still names the repository and file but adds no network or
   authentication hint
+
+### Requirement: Hub client honours endpoint and token environment
+The Hub client SHALL send requests to the endpoint configured via `HF_ENDPOINT` when that
+variable is set, and SHALL authenticate with the token from `HF_TOKEN` when that variable is
+set, instead of always contacting `https://huggingface.co` with the token file alone.
+
+#### Scenario: Custom endpoint
+- **WHEN** `HF_ENDPOINT` is set to a custom base URL
+- **THEN** Hub requests are sent to that endpoint rather than to `https://huggingface.co`
+
+#### Scenario: Token from the environment
+- **WHEN** `HF_TOKEN` is set
+- **THEN** requests carry an `Authorization: Bearer <token>` header with that token, taking
+  precedence over the token file written by `huggingface-cli login`
