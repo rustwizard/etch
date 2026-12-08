@@ -148,18 +148,17 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     );
     let use_guide_scale = guidance_scale > 1.0;
 
-    let api = hf_hub::api::sync::Api::new()?;
+    let api = crate::hub::client()?;
 
     // Resolve a model-relative path: local dir or HuggingFace
+    let model_repo_id = "John6666/the-araminta-experiment-fv5-sdxl";
     let model_file = {
         let local = args.local_model.clone();
-        let repo = api.repo(hf_hub::Repo::model(
-            "John6666/the-araminta-experiment-fv5-sdxl".to_string(),
-        ));
+        let repo = api.repo(hf_hub::Repo::model(model_repo_id.to_string()));
         move |rel: &str| -> Result<std::path::PathBuf> {
             match &local {
                 Some(dir) => Ok(std::path::PathBuf::from(dir).join(rel)),
-                None => crate::hub::fetch(&repo, rel),
+                None => crate::hub::fetch(model_repo_id, &repo, rel),
             }
         }
     };
@@ -171,8 +170,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         let path = match &args.local_model {
             Some(dir) => std::path::PathBuf::from(dir).join("tokenizer/tokenizer.json"),
             None => {
-                let repo = api.model("openai/clip-vit-large-patch14".to_string());
-                crate::hub::fetch(&repo, "tokenizer.json")?
+                let repo_id = "openai/clip-vit-large-patch14";
+                let repo = api.model(repo_id.to_string());
+                crate::hub::fetch(repo_id, &repo, "tokenizer.json")?
             }
         };
         Tokenizer::from_file(path).map_err(E::msg)?
@@ -183,8 +183,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         let path = match &args.local_model {
             Some(dir) => std::path::PathBuf::from(dir).join("tokenizer_2/tokenizer.json"),
             None => {
-                let repo = api.model("laion/CLIP-ViT-bigG-14-laion2B-39B-b160k".to_string());
-                crate::hub::fetch(&repo, "tokenizer.json")?
+                let repo_id = "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k";
+                let repo = api.model(repo_id.to_string());
+                crate::hub::fetch(repo_id, &repo, "tokenizer.json")?
             }
         };
         Tokenizer::from_file(path).map_err(E::msg)?
