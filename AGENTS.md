@@ -89,9 +89,13 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-70 tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+74 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
+
+`tests/hub_endpoint.rs` is an end-to-end check that the CLI honours `HF_ENDPOINT` and
+`HF_TOKEN`: it points the binary at a local HTTP endpoint and asserts the request URL and
+`Authorization: Bearer` header plus the contextualized fetch error.
 
 Further tests are documented in `IMPROVEMENTS.md`, including:
 
@@ -227,7 +231,11 @@ pub fn pick_device(cpu: bool) -> Device
 
 ### Model loading (`src/hub.rs`)
 
-- `fetch(repo, filename)` wraps `hf_hub::ApiRepo::get()` and logs an info message. First run downloads; later runs return cached paths from `~/.cache/huggingface/`.
+- `fetch(repo_id, repo, filename)` wraps `hf_hub::ApiRepo::get()` and logs an info message. First run downloads; later runs return cached paths from `~/.cache/huggingface/`.
+- `client()` builds the Hub client through `ApiBuilder::from_env()` and passes `HF_TOKEN`
+  explicitly: `Api::new()` would always talk to `https://huggingface.co` and ignore the
+  token environment variable (it only reads the `huggingface-cli` token file).
+- Every fetch failure names the repository and file (`failed to fetch '<file>' from '<repo>'`) while keeping the Hub error as the cause, and adds a hint for 401/403 (gated/private repo → `HF_TOKEN` or `huggingface-cli login`) and transport errors (connectivity, proxy, `HF_ENDPOINT`); the classification looks through `ApiError::TooManyRetries`. Do not lose the `repo_id` argument when adding new call sites — it is the only source of the repository name in the message.
 - `log_model_size(path, label)` prints file size in MB/GB after each weight file loads.
 
 ## CLI overview
