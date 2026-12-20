@@ -195,6 +195,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     let guidance_scale = args.guidance_scale;
     let use_guide_scale = guidance_scale > 1.0;
 
+    crate::signals::check("prepare")?;
     let api = crate::hub::client()?;
 
     // Resolve a model-relative path: local dir or HuggingFace
@@ -225,8 +226,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         None => {
             let repo_id = "openai/clip-vit-large-patch14";
             let repo = api.model(repo_id.to_string());
-            let (path, source) =
-                crate::hub::fetch_source("tokenizer_1", repo_id, &repo, "tokenizer.json")?;
+            let (path, source) = crate::signals::stage("tokenizer 1", || {
+                crate::hub::fetch_source("tokenizer_1", repo_id, &repo, "tokenizer.json")
+            })?;
             weights.push(source);
             path
         }
@@ -246,8 +248,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         None => {
             let repo_id = "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k";
             let repo = api.model(repo_id.to_string());
-            let (path, source) =
-                crate::hub::fetch_source("tokenizer_2", repo_id, &repo, "tokenizer.json")?;
+            let (path, source) = crate::signals::stage("tokenizer 2", || {
+                crate::hub::fetch_source("tokenizer_2", repo_id, &repo, "tokenizer.json")
+            })?;
             weights.push(source);
             path
         }
@@ -261,14 +264,18 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         ));
     }
 
-    let te1_path = model_file("text_encoder/model.safetensors")?;
+    let te1_path = crate::signals::stage("text encoder 1 files", || {
+        model_file("text_encoder/model.safetensors")
+    })?;
     weights.push(crate::hub::source_for_path(
         "text_encoder_1",
         model_repo_opt,
         "text_encoder/model.safetensors",
         &te1_path,
     ));
-    let te2_path = model_file("text_encoder_2/model.safetensors")?;
+    let te2_path = crate::signals::stage("text encoder 2 files", || {
+        model_file("text_encoder_2/model.safetensors")
+    })?;
     weights.push(crate::hub::source_for_path(
         "text_encoder_2",
         model_repo_opt,
@@ -284,8 +291,12 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         remote_encoder_identities(&tok1_path, &tok2_path, &te1_path, &te2_path)
     };
 
-    let tok1 = Tokenizer::from_file(&tok1_path).map_err(E::msg)?;
-    let tok2 = Tokenizer::from_file(&tok2_path).map_err(E::msg)?;
+    let tok1 = crate::signals::stage("tokenizer 1 load", || {
+        Tokenizer::from_file(&tok1_path).map_err(E::msg)
+    })?;
+    let tok2 = crate::signals::stage("tokenizer 2 load", || {
+        Tokenizer::from_file(&tok2_path).map_err(E::msg)
+    })?;
 
     // Load LoRA weights once; shared across UNet and both text encoders.
     let lora_map: Option<std::sync::Arc<HashMap<String, Tensor>>> = if let Some(p) = &args.lora {
@@ -297,8 +308,10 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
             p,
             std::path::Path::new(p),
         ));
+        crate::signals::check("LoRA load")?;
         info!("Loading LoRA: {p} (scale {})", args.lora_scale);
         let map = candle_core::safetensors::load(p, &Device::Cpu)?;
+        crate::signals::check("LoRA loaded")?;
         anyhow::ensure!(
             map.keys().any(|k| k.ends_with(".lora_down.weight")),
             "{p}: no LoRA keys found (expected keys ending in .lora_down.weight) — is this a valid LoRA file?"
@@ -310,10 +323,18 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     // Build embeddings from both encoders and cat along hidden dim
     let text_embeddings = {
-        let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
-        if cache.is_none() {
+        let cache = if args.no_cache {
             info!("Embedding cache disabled by --no-cache");
-        }
+            None
+        } else {
+            match EmbeddingCache::default_dir() {
+                Some(dir) => Some(EmbeddingCache::new(dir)),
+                None => {
+                    tracing::warn!("Embedding cache disabled: cannot determine the home directory");
+                    None
+                }
+            }
+        };
         let cache_key = if cache.is_some() {
             Some(embedding_cache_key(
                 args,
@@ -366,10 +387,12 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
                 .as_ref()
                 .map(|m| (m.as_ref(), "lora_te2_", args.lora_scale));
             let load_te1 = || -> Result<Tensor> {
+                crate::signals::check("SDXL text encoder")?;
                 crate::hub::log_model_size(&te1_path, "CLIP-1 (ViT-L/14)");
                 sdxl_clip_emb(&ctx, &tok1, te1_path, &sd_config.clip, lora1)
             };
             let load_te2 = || -> Result<Tensor> {
+                crate::signals::check("SDXL text encoder")?;
                 crate::hub::log_model_size(&te2_path, "CLIP-2 (ViT-bigG)");
                 sdxl_clip_emb(&ctx, &tok2, te2_path, clip2_config, lora2)
             };
@@ -405,12 +428,13 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         Tensor::cat(&[emb1, emb2], D::Minus1)?
     };
     info!("Text embeddings: {:?}", text_embeddings.shape());
+    crate::signals::check("UNet load")?;
 
     let unet = {
         // Architecture comes from the model's own diffusers config, for both
         // the LoRA and the plain path — a hardcoded SDXL-base layout would
         // silently mis-build any local model with a different UNet.
-        let unet_cfg_path = model_file("unet/config.json")?;
+        let unet_cfg_path = crate::signals::stage("UNet files", || model_file("unet/config.json"))?;
         weights.push(crate::hub::source_for_path(
             "unet_config",
             model_repo_opt,
@@ -418,7 +442,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
             &unet_cfg_path,
         ));
         let unet_cfg = config::load_unet_config(&unet_cfg_path)?;
-        let unet_weights = model_file("unet/diffusion_pytorch_model.safetensors")?;
+        let unet_weights = crate::signals::stage("UNet files", || {
+            model_file("unet/diffusion_pytorch_model.safetensors")
+        })?;
         weights.push(crate::hub::source_for_path(
             "unet_weights",
             model_repo_opt,
@@ -474,6 +500,8 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         }
     };
 
+    crate::signals::check("VAE load")?;
+
     // Load VAE now (rather than per-image) so batch runs reuse it too. This keeps
     // the UNet resident during decode — the same tradeoff as the DiT in FLUX.
     let vae_device = if args.vae_cpu {
@@ -481,7 +509,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     } else {
         device.clone()
     };
-    let vae_path = model_file("vae/diffusion_pytorch_model.safetensors")?;
+    let vae_path = crate::signals::stage("VAE files", || {
+        model_file("vae/diffusion_pytorch_model.safetensors")
+    })?;
     weights.push(crate::hub::source_for_path(
         "vae",
         model_repo_opt,
@@ -490,6 +520,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     ));
     crate::hub::log_model_size(&vae_path, "VAE");
     let vae = sd_config.build_vae(vae_path, &vae_device, DType::F32)?;
+    crate::signals::check("prepare")?;
 
     match args.scheduler {
         SamplerType::EulerA => info!("Scheduler: Euler Ancestral"),
@@ -528,22 +559,27 @@ fn generate_sdxl(p: &SdxlPrepared, request: &GenerateRequest) -> Result<()> {
     };
 
     // Host-generated noise keeps `--seed` reproducible on every backend.
-    let mut latents = (crate::noise::randn(seed, &[1, 4, p.height / 8, p.width / 8], &p.device)?
-        * scheduler.init_noise_sigma())?
-    .to_dtype(p.dtype)?;
+    let initial_latents =
+        (crate::noise::randn(seed, &[1, 4, p.height / 8, p.width / 8], &p.device)?
+            * scheduler.init_noise_sigma())?
+        .to_dtype(p.dtype)?;
+    // `run_steps` takes an FnMut closure; Some/None lets each step take the
+    // tensor by value without cloning it.
+    let mut latents = Some(initial_latents);
 
     let timesteps = scheduler.timesteps().to_vec();
-    let pb = crate::progress::denoising_bar(p.n_steps);
-    for (step, &timestep) in timesteps.iter().enumerate() {
-        if crate::signals::interrupted() {
-            pb.finish_and_clear();
-            anyhow::bail!("interrupted by user");
-        }
+    let n_steps = timesteps.len();
+    let pb = crate::progress::denoising_bar(n_steps);
+    // run_steps polls before every step and once after the last one, so a
+    // Ctrl-C received during the final forward is not lost.
+    let steps_result = crate::signals::run_steps("denoising", n_steps, |step| {
+        let timestep = timesteps[step];
+        let current = latents.take().expect("latent tensor present");
         let step_start = std::time::Instant::now();
         let latent_input = if p.use_guide_scale {
-            Tensor::cat(&[&latents, &latents], 0)?
+            Tensor::cat(&[&current, &current], 0)?
         } else {
-            latents.clone()
+            current.clone()
         };
         let latent_input = scheduler.scale_model_input(latent_input, step)?;
         let noise_pred = p
@@ -556,15 +592,22 @@ fn generate_sdxl(p: &SdxlPrepared, request: &GenerateRequest) -> Result<()> {
         } else {
             noise_pred
         };
-        latents = scheduler.step(&noise_pred, step, &latents)?;
+        latents = Some(scheduler.step(&noise_pred, step, &current)?);
         let dur = step_start.elapsed();
-        let eta = dur.as_secs_f32() * (p.n_steps.saturating_sub(step + 1)) as f32;
+        let eta = dur.as_secs_f32() * (n_steps.saturating_sub(step + 1)) as f32;
         pb.set_message(format!("{:.1}s/step  ETA {:.0}s", dur.as_secs_f32(), eta));
         pb.inc(1);
+        Ok(())
+    });
+    if let Err(e) = steps_result {
+        pb.finish_and_clear();
+        return Err(e);
     }
     pb.finish_with_message("done");
 
-    let latents = latents.to_device(&p.vae_device)?;
+    let latents = latents
+        .expect("latent tensor present after the loop")
+        .to_device(&p.vae_device)?;
     let latents_f32 = (latents.to_dtype(DType::F32)? / p.vae_scale)?;
     let img = if p.vae_tile_size > 0 {
         let tile_size = p.vae_tile_size;
@@ -581,9 +624,13 @@ fn generate_sdxl(p: &SdxlPrepared, request: &GenerateRequest) -> Result<()> {
     } else {
         p.vae.decode(&latents_f32)?
     };
+    // Tiled and non-tiled decodes both end here; a Ctrl-C during the last
+    // tile/forward would otherwise be lost before the image is written.
+    crate::signals::check("VAE decode")?;
     let img = img.to_device(&Device::Cpu)?;
     let img = ((img / 2.)? + 0.5)?.clamp(0f32, 1f32)?;
     let img = (img * 255.)?.to_dtype(DType::U8)?;
+    crate::signals::check("save image")?;
     let out = request.output.as_str();
     image::save_image(&img.i(0)?, out)?;
     info!("Saved to {out}");

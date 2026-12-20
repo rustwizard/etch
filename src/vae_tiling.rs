@@ -9,6 +9,29 @@ pub fn tiled_decode(
     output_w: usize,
     decode: impl Fn(&Tensor) -> Result<Tensor>,
 ) -> Result<Tensor> {
+    tiled_decode_checked(
+        latent,
+        tile_size,
+        overlap,
+        output_h,
+        output_w,
+        decode,
+        crate::signals::interrupted,
+    )
+}
+
+/// Same as [`tiled_decode`], with an injectable cancellation probe. The probe
+/// is consulted before every tile, so an interrupt stops before the next tile
+/// decode starts (tests use this instead of the process-wide Ctrl-C flag).
+fn tiled_decode_checked(
+    latent: &Tensor,
+    tile_size: usize,
+    overlap: usize,
+    output_h: usize,
+    output_w: usize,
+    decode: impl Fn(&Tensor) -> Result<Tensor>,
+    should_stop: impl Fn() -> bool,
+) -> Result<Tensor> {
     let (_batch, _channels, h, w) = latent.dims4()?;
 
     anyhow::ensure!(
@@ -67,6 +90,9 @@ pub fn tiled_decode(
             let feather_left = x0 > 0;
             let feather_right = x1 < w;
 
+            if should_stop() {
+                anyhow::bail!("interrupted by user (VAE tile decode)");
+            }
             let tile_latent = latent.narrow(2, y0, ty_h)?.narrow(3, x0, tx_w)?;
             let tile_decoded = decode(&tile_latent)?;
 
@@ -119,6 +145,12 @@ pub fn tiled_decode(
             x0 += stride;
         }
         y0 += stride;
+    }
+
+    // A Ctrl-C received while the last tile was decoding has no next
+    // iteration to notice it: check once more before returning the output.
+    if should_stop() {
+        anyhow::bail!("interrupted by user (VAE tile decode)");
     }
 
     // Every output pixel is covered by at least one tile whose feather ramp
@@ -225,6 +257,100 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_every_tile() -> Result<()> {
+        let device = Device::Cpu;
+        let latent = Tensor::zeros((1, 3, 8, 8), DType::F32, &device)?;
+        let decoded = std::cell::Cell::new(0usize);
+        let stop = std::cell::Cell::new(false);
+        let err = tiled_decode_checked(
+            &latent,
+            4,
+            2,
+            8,
+            8,
+            |t| {
+                decoded.set(decoded.get() + 1);
+                stop.set(true); // cancel after the first decoded tile
+                Ok(t.clone())
+            },
+            || stop.get(),
+        )
+        .expect_err("cancellation must stop the tile loop");
+        assert!(
+            format!("{err:#}").contains("interrupted by user"),
+            "{err:#}"
+        );
+        assert_eq!(
+            decoded.get(),
+            1,
+            "the next tile must not start after cancellation"
+        );
+
+        let decoded = std::cell::Cell::new(0usize);
+        let err = tiled_decode_checked(
+            &latent,
+            4,
+            2,
+            8,
+            8,
+            |t| {
+                decoded.set(decoded.get() + 1);
+                Ok(t.clone())
+            },
+            || true,
+        )
+        .expect_err("cancelled before the first tile");
+        assert!(
+            format!("{err:#}").contains("interrupted by user"),
+            "{err:#}"
+        );
+        assert_eq!(decoded.get(), 0, "no tile may decode once cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_after_the_last_tile_is_reported() -> Result<()> {
+        let device = Device::Cpu;
+        let latent = Tensor::zeros((1, 3, 8, 8), DType::F32, &device)?;
+        // tile_size=4, overlap=2, latent 8x8 -> stride 2 -> 4x4 = 16 tiles.
+        let total = {
+            let mut n = 0;
+            for _ in (0..8).step_by(2) {
+                for _ in (0..8).step_by(2) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let decoded = std::cell::Cell::new(0usize);
+        let stop = std::cell::Cell::new(false);
+        let err = tiled_decode_checked(
+            &latent,
+            4,
+            2,
+            8,
+            8,
+            |t| {
+                decoded.set(decoded.get() + 1);
+                stop.set(decoded.get() == total);
+                Ok(t.clone())
+            },
+            || stop.get(),
+        )
+        .expect_err("a cancel during the last tile must not be lost");
+        assert!(
+            format!("{err:#}").contains("interrupted by user"),
+            "{err:#}"
+        );
+        assert_eq!(
+            decoded.get(),
+            total,
+            "all tiles ran, the trailing check fired"
+        );
         Ok(())
     }
 }

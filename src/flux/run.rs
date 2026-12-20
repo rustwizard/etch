@@ -86,6 +86,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         height / 8,
         width / 8,
     )?;
+    crate::signals::check("prepare")?;
     let api = crate::hub::client()?;
     let mut weights: Vec<WeightSource> = Vec::new();
     let quantization = effective_quantization(args);
@@ -106,15 +107,24 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     };
     let bf_repo = api.repo(hf_hub::Repo::model(bf_repo_name.to_string()));
 
-    let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
-    if cache.is_none() {
+    let cache = if args.no_cache {
         info!("Embedding cache disabled by --no-cache");
-    }
+        None
+    } else {
+        match EmbeddingCache::default_dir() {
+            Some(dir) => Some(EmbeddingCache::new(dir)),
+            None => {
+                tracing::warn!("Embedding cache disabled: cannot determine the home directory");
+                None
+            }
+        }
+    };
 
     // Resolve the text-encoder/tokenizer files up front: their effective
     // identity is part of the embedding cache key, and the paths are reused by
     // the encoder loaders below (no second resolution).
     let text_paths = resolve_text_paths(&api, &mut weights)?;
+    crate::signals::check("text encoder files")?;
     let cache_key = flux_embedding_cache_key(args, dtype, &text_paths.identities());
 
     // A missing entry is a silent miss; an unreadable or incomplete entry
@@ -148,6 +158,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         }
         (t5_emb, clip_emb)
     };
+    crate::signals::check("text encoding")?;
     info!("T5: {:?}", t5_emb.shape());
     info!("CLIP: {:?}", clip_emb.shape());
 
@@ -177,6 +188,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         }
         _ => flux::sampling::get_schedule(n_steps, None),
     };
+    crate::signals::check("FLUX DiT load")?;
     let model = if let Some(gguf_path) = &args.gguf {
         weights.push(crate::hub::source_for_path(
             "dit",
@@ -219,6 +231,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
         FluxModel::Full(Box::new(flux::model::Flux::new(&cfg, vb)?))
     };
+    crate::signals::check("FLUX DiT loaded")?;
     // schnell is a distilled model — guidance embedding is absent from its weights.
     // dev has guidance conditioning; a separate CLI flag keeps it from clashing
     // with --guidance-scale (SDXL) which uses a very different scale (7.5 vs 3.5).
@@ -245,6 +258,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         _ => flux::autoencoder::Config::schnell(),
     };
     let vae = flux::autoencoder::AutoEncoder::new(&vae_cfg, vb)?;
+    crate::signals::check("prepare")?;
 
     Ok(FluxPrepared {
         height,
@@ -279,40 +293,45 @@ fn generate_flux(p: &FluxPrepared, request: &GenerateRequest) -> Result<()> {
     // tensors (img_ids/txt_ids/txt/vec) are seed-independent and come from
     // prepare, so no per-seed copies of the embeddings are made.
     let (bs, c, h, w) = noise.dims4()?;
-    let mut img = noise
+    let initial_img = noise
         .reshape((bs, c, h / 2, 2, w / 2, 2))?
         .permute((0, 2, 4, 1, 3, 5))?
         .reshape((bs, h / 2 * w / 2, c * 4))?;
-    let denoised = {
-        let n_steps = p.timesteps.len().saturating_sub(1);
-        let pb = crate::progress::denoising_bar(n_steps);
-        for (step, window) in p.timesteps.windows(2).enumerate() {
-            if crate::signals::interrupted() {
-                pb.finish_and_clear();
-                anyhow::bail!("interrupted by user");
-            }
-            let (t_curr, t_prev) = (window[0], window[1]);
-            let t_vec = Tensor::full(t_curr as f32, bs, &p.flux_device)?;
-            let step_start = std::time::Instant::now();
-            let pred = flux::WithForward::forward(
-                &p.model,
-                &img,
-                &p.img_ids,
-                &p.t5_emb,
-                &p.txt_ids,
-                &t_vec,
-                &p.clip_emb,
-                p.guidance.as_ref(),
-            )?;
-            img = (img + (pred * (t_prev - t_curr))?)?;
-            let dur = step_start.elapsed();
-            let eta = dur.as_secs_f32() * (n_steps.saturating_sub(step + 1)) as f32;
-            pb.set_message(format!("{:.1}s/step  ETA {:.0}s", dur.as_secs_f32(), eta));
-            pb.inc(1);
-        }
-        pb.finish_with_message("done");
-        img
-    };
+    // `run_steps` takes an FnMut closure; Some/None lets each step take the
+    // tensor by value without cloning it.
+    let mut img = Some(initial_img);
+    let n_steps = p.timesteps.len().saturating_sub(1);
+    let pb = crate::progress::denoising_bar(n_steps);
+    // run_steps polls before every step and once after the last one, so a
+    // Ctrl-C received during the final forward is not lost.
+    let steps_result = crate::signals::run_steps("denoising", n_steps, |step| {
+        let current = img.take().expect("denoise tensor present");
+        let (t_curr, t_prev) = (p.timesteps[step], p.timesteps[step + 1]);
+        let t_vec = Tensor::full(t_curr as f32, bs, &p.flux_device)?;
+        let step_start = std::time::Instant::now();
+        let pred = flux::WithForward::forward(
+            &p.model,
+            &current,
+            &p.img_ids,
+            &p.t5_emb,
+            &p.txt_ids,
+            &t_vec,
+            &p.clip_emb,
+            p.guidance.as_ref(),
+        )?;
+        img = Some((current + (pred * (t_prev - t_curr))?)?);
+        let dur = step_start.elapsed();
+        let eta = dur.as_secs_f32() * (n_steps.saturating_sub(step + 1)) as f32;
+        pb.set_message(format!("{:.1}s/step  ETA {:.0}s", dur.as_secs_f32(), eta));
+        pb.inc(1);
+        Ok(())
+    });
+    if let Err(e) = steps_result {
+        pb.finish_and_clear();
+        return Err(e);
+    }
+    pb.finish_with_message("done");
+    let denoised = img.expect("denoise tensor present after the loop");
     let unpacked = flux::sampling::unpack(&denoised, p.height, p.width)?;
     // The VAE decoder weights are always F32; cast the latent to match. Without
     // this, BF16 latents from Metal inference fail with a conv2d dtype mismatch.
@@ -329,8 +348,12 @@ fn generate_flux(p: &FluxPrepared, request: &GenerateRequest) -> Result<()> {
         p.vae.decode(&img)?
     };
 
+    // Tiled and non-tiled decodes both end here; a Ctrl-C during the last
+    // tile/forward would otherwise be lost before the image is written.
+    crate::signals::check("VAE decode")?;
     let img = img.to_device(&Device::Cpu)?;
     let img = ((img.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?.to_dtype(DType::U8)?;
+    crate::signals::check("save image")?;
     let out = request.output.as_str();
     image::save_image(&img.i(0)?, out)?;
     info!("Saved to {out}");
@@ -367,32 +390,39 @@ fn resolve_text_paths(
 ) -> Result<FluxTextPaths> {
     let t5_repo_id = "mcmonkey/google_t5-v1_1-xxl_encoderonly";
     let t5_repo = api.model(t5_repo_id.to_string());
-    let (t5_model, s) =
-        crate::hub::fetch_source("t5_weights", t5_repo_id, &t5_repo, "model.safetensors")?;
+    let (t5_model, s) = crate::signals::stage("T5 files", || {
+        crate::hub::fetch_source("t5_weights", t5_repo_id, &t5_repo, "model.safetensors")
+    })?;
     weights.push(s);
-    let (t5_config, s) =
-        crate::hub::fetch_source("t5_config", t5_repo_id, &t5_repo, "config.json")?;
+    let (t5_config, s) = crate::signals::stage("T5 files", || {
+        crate::hub::fetch_source("t5_config", t5_repo_id, &t5_repo, "config.json")
+    })?;
     weights.push(s);
     let mt5_repo_id = "lmz/mt5-tokenizers";
     let mt5_repo = api.model(mt5_repo_id.to_string());
-    let (t5_tokenizer, s) = crate::hub::fetch_source(
-        "t5_tokenizer",
-        mt5_repo_id,
-        &mt5_repo,
-        "t5-v1_1-xxl.tokenizer.json",
-    )?;
+    let (t5_tokenizer, s) = crate::signals::stage("T5 files", || {
+        crate::hub::fetch_source(
+            "t5_tokenizer",
+            mt5_repo_id,
+            &mt5_repo,
+            "t5-v1_1-xxl.tokenizer.json",
+        )
+    })?;
     weights.push(s);
     let clip_repo_id = "openai/clip-vit-large-patch14";
     let clip_repo = api.model(clip_repo_id.to_string());
-    let (clip_model, s) = crate::hub::fetch_source(
-        "clip_weights",
-        clip_repo_id,
-        &clip_repo,
-        "model.safetensors",
-    )?;
+    let (clip_model, s) = crate::signals::stage("CLIP files", || {
+        crate::hub::fetch_source(
+            "clip_weights",
+            clip_repo_id,
+            &clip_repo,
+            "model.safetensors",
+        )
+    })?;
     weights.push(s);
-    let (clip_tokenizer, s) =
-        crate::hub::fetch_source("clip_tokenizer", clip_repo_id, &clip_repo, "tokenizer.json")?;
+    let (clip_tokenizer, s) = crate::signals::stage("CLIP files", || {
+        crate::hub::fetch_source("clip_tokenizer", clip_repo_id, &clip_repo, "tokenizer.json")
+    })?;
     weights.push(s);
     Ok(FluxTextPaths {
         t5_model,
@@ -471,6 +501,7 @@ fn load_and_encode_text(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<(Tensor, Tensor)> {
+    crate::signals::check("text encoding")?;
     if args.sequential_te {
         let t5_emb = load_and_encode_t5(args, paths, device, dtype, flux_device)?;
         let clip_emb = load_and_encode_clip(args, paths, device, dtype, flux_device)?;
@@ -500,21 +531,32 @@ fn load_and_encode_t5(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
-    crate::hub::log_model_size(&paths.t5_model, "T5-v1.1-XXL");
-    let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(std::slice::from_ref(&paths.t5_model), dtype, device)?
-    };
-    let config: t5::Config = serde_json::from_str(&std::fs::read_to_string(&paths.t5_config)?)?;
-    let mut model = t5::T5EncoderModel::load(vb, &config)?;
-    let tokenizer = Tokenizer::from_file(&paths.t5_tokenizer).map_err(E::msg)?;
-    let mut tokens = tokenizer
-        .encode(args.prompt.as_str(), true)
-        .map_err(E::msg)?
-        .get_ids()
-        .to_vec();
-    tokens.resize(256, 0);
-    let emb = model.forward(&Tensor::new(&tokens[..], device)?.unsqueeze(0)?)?;
-    Ok(emb.to_device(flux_device)?)
+    let mut model = crate::signals::stage("T5 load", || -> Result<t5::T5EncoderModel> {
+        crate::hub::log_model_size(&paths.t5_model, "T5-v1.1-XXL");
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                std::slice::from_ref(&paths.t5_model),
+                dtype,
+                device,
+            )?
+        };
+        let config: t5::Config = serde_json::from_str(&std::fs::read_to_string(&paths.t5_config)?)?;
+        Ok(t5::T5EncoderModel::load(vb, &config)?)
+    })?;
+    let tokens = crate::signals::stage("T5 tokenize", || -> Result<Vec<u32>> {
+        let tokenizer = Tokenizer::from_file(&paths.t5_tokenizer).map_err(E::msg)?;
+        let mut tokens = tokenizer
+            .encode(args.prompt.as_str(), true)
+            .map_err(E::msg)?
+            .get_ids()
+            .to_vec();
+        tokens.resize(256, 0);
+        Ok(tokens)
+    })?;
+    let emb = crate::signals::stage("T5 encode", || -> Result<Tensor> {
+        Ok(model.forward(&Tensor::new(&tokens[..], device)?.unsqueeze(0)?)?)
+    })?;
+    crate::signals::stage("T5 encode", || Ok(emb.to_device(flux_device)?))
 }
 
 fn load_and_encode_clip(
@@ -524,36 +566,52 @@ fn load_and_encode_clip(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
-    crate::hub::log_model_size(&paths.clip_model, "CLIP ViT-L/14");
-    let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(std::slice::from_ref(&paths.clip_model), dtype, device)?
-    };
-    let config = clip::text_model::ClipTextConfig {
-        vocab_size: 49408,
-        projection_dim: 768,
-        activation: clip::text_model::Activation::QuickGelu,
-        intermediate_size: 3072,
-        embed_dim: 768,
-        max_position_embeddings: 77,
-        pad_with: None,
-        num_hidden_layers: 12,
-        num_attention_heads: 12,
-    };
-    let model = clip::text_model::ClipTextTransformer::new(vb.pp("text_model"), &config)?;
-    let tokenizer = Tokenizer::from_file(&paths.clip_tokenizer).map_err(E::msg)?;
-    let eos_id = tokenizer
-        .token_to_id("<|endoftext|>")
-        .ok_or_else(|| anyhow::anyhow!("CLIP tokenizer has no <|endoftext|> token"))?;
-    let ids = tokenizer
-        .encode(args.prompt.as_str(), true)
-        .map_err(E::msg)?
-        .get_ids()
-        .to_vec();
-    // FLUX CLIP has max_position_embeddings=77 and pad_with=None; raw ids
-    // longer than 77 used to fail at the position embedding.
-    let tokens = clip_input_ids(ids, eos_id, FLUX_CLIP_TOKENS);
-    let emb = model.forward(&Tensor::new(tokens.as_slice(), device)?.unsqueeze(0)?)?;
-    Ok(emb.to_device(flux_device)?)
+    let model = crate::signals::stage(
+        "CLIP load",
+        || -> Result<clip::text_model::ClipTextTransformer> {
+            crate::hub::log_model_size(&paths.clip_model, "CLIP ViT-L/14");
+            let vb = unsafe {
+                VarBuilder::from_mmaped_safetensors(
+                    std::slice::from_ref(&paths.clip_model),
+                    dtype,
+                    device,
+                )?
+            };
+            let config = clip::text_model::ClipTextConfig {
+                vocab_size: 49408,
+                projection_dim: 768,
+                activation: clip::text_model::Activation::QuickGelu,
+                intermediate_size: 3072,
+                embed_dim: 768,
+                max_position_embeddings: 77,
+                pad_with: None,
+                num_hidden_layers: 12,
+                num_attention_heads: 12,
+            };
+            Ok(clip::text_model::ClipTextTransformer::new(
+                vb.pp("text_model"),
+                &config,
+            )?)
+        },
+    )?;
+    let tokens = crate::signals::stage("CLIP tokenize", || -> Result<Vec<u32>> {
+        let tokenizer = Tokenizer::from_file(&paths.clip_tokenizer).map_err(E::msg)?;
+        let eos_id = tokenizer
+            .token_to_id("<|endoftext|>")
+            .ok_or_else(|| anyhow::anyhow!("CLIP tokenizer has no <|endoftext|> token"))?;
+        let ids = tokenizer
+            .encode(args.prompt.as_str(), true)
+            .map_err(E::msg)?
+            .get_ids()
+            .to_vec();
+        // FLUX CLIP has max_position_embeddings=77 and pad_with=None; raw ids
+        // longer than 77 used to fail at the position embedding.
+        Ok(clip_input_ids(ids, eos_id, FLUX_CLIP_TOKENS))
+    })?;
+    let emb = crate::signals::stage("CLIP encode", || -> Result<Tensor> {
+        Ok(model.forward(&Tensor::new(tokens.as_slice(), device)?.unsqueeze(0)?)?)
+    })?;
+    crate::signals::stage("CLIP encode", || Ok(emb.to_device(flux_device)?))
 }
 
 #[cfg(test)]

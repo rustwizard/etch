@@ -82,14 +82,14 @@ cargo clippy --features metal   # or --features cuda
 
 - `src/main.rs` starts with `#![deny(clippy::unwrap_used)]`. Prefer `?` or `.expect("message")` with a descriptive message.
 - Toolchain is pinned to `stable` in `rust-toolchain.toml`.
-- Run `cargo clippy --features metal` (or `cuda`) locally before pushing GPU-related changes; CI does **not** compile those feature combinations.
+- Run `cargo clippy --features metal` (or `cuda`) locally before pushing GPU-related changes; CI only compiles the Metal feature (`metal-check` job), not CUDA.
 
 ## Testing
 
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-98 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+103 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -112,13 +112,12 @@ integration tests separate from the full model smoke test.
 
 Two GitHub Actions workflows live in `.github/workflows/`:
 
-1. **`ci.yml`** — runs on push/PR to `master` on `ubuntu-latest`:
-   - `openspec validate --all --strict` (Node 22 via `setup-node`, CLI pinned to 2.3.0)
-   - `cargo fmt --check`
-   - `cargo check`
-   - `cargo clippy -- -D warnings`
-   - `cargo test`
-   - This runs **without** GPU features, so Metal/CUDA code paths are not validated in CI.
+1. **`ci.yml`** — runs on push/PR to `master`:
+   - `check` job on `ubuntu-latest` (CPU features only): `openspec validate --all --strict`
+     (Node 22 via `setup-node`, CLI pinned to 2.3.0), `cargo fmt --check`, `cargo check`,
+     `cargo clippy -- -D warnings`, `cargo test`;
+   - `metal-check` job on `macos-latest`: `cargo check --features metal`, so the Metal
+     feature compiles in CI. CUDA is still not validated in CI.
 
 2. **`mirror.yml`** — mirrors `master` and `v*` tags to `gitverse.ru:rustwizard/etch.git` via SSH deploy key (`secrets.GITVERSE_SSH_KEY`).
 
@@ -321,7 +320,7 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 - **Run manifest in the log** — every `log.jsonl` entry has `schema_version: 2` and a `manifest` object built once in `main` from the effective `PreparedDescription`: steps/height/width/dtype actually used, canonical kebab-case model/scheduler names, `etch_version`, `noise_algorithm`, tiling flags, seed source and weight provenance (Hub repo + snapshot revision, or local path). `selected_device` is the device chosen by `pick_device` (per-stage overrides like GGUF's CPU DiT are not folded into it). Optional fields come from the prepared state, not blindly from `Args`: SDXL records `lora_scale`, `clip_skip` and a `lora` weight entry with its local path; `quantization` is set only for Hub GGUF weights actually selected by `--quantization` — a local `--gguf` path ignores that flag, so the field is omitted. Top-level `model`, `steps`, `scheduler`, etc. remain, with canonical names and effective step counts. `RunManifest::build` is the single place that maps `Args`+`PreparedDescription` to log fields; add new effective settings there rather than to individual pipeline logs.
 - **Batch mode continues on failure** — if one seed fails, the loop proceeds to the next seed. `process_seed` returns `Generated`/`Failed`/`Interrupted`; directory setup failures are seed failures, success/failure log I/O errors only warn, and image encoding is atomic (temp file + rename).
 - **Batch mode keeps weights resident** — `prepare` loads DiT/UNet **and** VAE once; the denoiser stays in memory during VAE decode (tradeoff for fast batch runs). Mitigations on tight memory: `--vae-cpu`, `--vae-tile-size`, GGUF models.
-- **Ctrl-C** — first press stops gracefully at the next denoising step / seed boundary (exit code 130, progress bar cleared, no failure log entry); second press exits immediately. Long phases without checkpoints (model load, VAE decode) only respond to the second press.
+- **Ctrl-C** — first press stops gracefully at the next cooperative checkpoint. `signals::stage` wraps each synchronous fetch, load, tokenize and encode step with a check before and after the work; `signals::run_steps` checks before every denoising step and **after the last one**; VAE tiles are checked before each tile and once after the final tile; both pipelines also check after the VAE decode and immediately before `save_image`. A cancelled `prepare` makes main exit 130 with no failure log and no image; a cancelled generate goes through `SeedOutcome::Interrupted` (exit 130, progress bar cleared, no image). A single synchronous download or model forward is still not interruptible — the second press exits immediately at any point (including load/VAE decode).
 - **VAE CPU offload** — `--vae-cpu` avoids Metal pool growth / CUDA OOM from VAE intermediate activations; decode is slower (~10–30s for 1024×1024).
 - **Embedding cache** — repeated runs with the same prompt skip T5/CLIP loading by caching embeddings to `~/.cache/etch/embeddings/`. Cache keys are length-prefixed and versioned (`KEY_FORMAT_VERSION` in `src/cache.rs`) so part sequences can never collide. The key includes prompt, model type, compute dtype, per-encoder encoding versions for FLUX (`t5_encoding=v1`, `clip_encoding=v2`), the resolved Hub snapshot revisions of the tokenizers, configs and text encoders (both pipelines; local models use their content digests), and for SDXL also SHA-256 digests of the LoRA file contents (plus scale) and, for `--local-model`, of the four embedding-relevant files (`tokenizer/tokenizer.json`, `tokenizer_2/tokenizer.json`, both `text_encoder*/model.safetensors` — hashing a few GB once per run), clip_skip, and the CFG batch layout (`cfg1`/`cfg2` — embeddings are batch-2 when `--guidance-scale > 1`). Anything that changes embedding shape or dtype **must** be added to the key or cached tensors will collide across configurations. `--no-cache` disables the cache for a run: embeddings are recomputed, nothing is written, and the `--lora`/`--local-model` file digests are skipped because they only exist to key the cache. Cache is saved in safetensors format; writes go to a unique temp file in the same directory followed by an atomic rename, so a crash cannot leave a truncated entry. Reads distinguish a silent miss (`Ok(None)`) from an unreadable/incomplete entry (`Err` with the reason) — the pipelines warn and recompute on `Err`, which also overwrites the bad entry.
 - **`--sequential-te`** — loads text encoders sequentially instead of in parallel (applies to both pipelines). In FLUX, peak VRAM during text encoding drops from ~11 GB to ~1.5 GB; in SDXL, only one of CLIP-1/CLIP-2 is resident at a time. Slightly slower startup (~2–4s).
