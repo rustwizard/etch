@@ -1,6 +1,30 @@
 use anyhow::Result;
 use candle_core::Tensor;
-use candle_transformers::models::stable_diffusion::schedulers::Scheduler;
+
+/// Index-addressed scheduler interface used by the SDXL denoising loop.
+///
+/// The `step` parameter of every method is the **step index**
+/// (`0..timesteps().len()`), not the timestep value. Timesteps are only model
+/// conditioning inputs and may repeat (e.g. `n_steps = 2` produces `[t, t]`),
+/// so they must never be used to look up a schedule position.
+pub trait StepScheduler {
+    /// Conditioning timestep for each step, in order.
+    fn timesteps(&self) -> &[usize];
+
+    /// Initial noise scale applied to the starting latent.
+    fn init_noise_sigma(&self) -> f64;
+
+    /// Scale the model input for `step`.
+    fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor>;
+
+    /// Advance the schedule by `step`.
+    fn step(
+        &mut self,
+        model_output: &Tensor,
+        step: usize,
+        sample: &Tensor,
+    ) -> candle_core::Result<Tensor>;
+}
 
 // ScaledLinear beta schedule used by both SDXL Karras schedulers.
 // Returns (all_sigmas, sigma_max, sigma_min) for n_steps inference steps.
@@ -75,11 +99,14 @@ pub(crate) fn build_karras_schedule(
     (sigmas, timesteps)
 }
 
-fn timestep_index(timesteps: &[usize], timestep: usize) -> candle_core::Result<usize> {
-    timesteps
-        .iter()
-        .position(|&t| t == timestep)
-        .ok_or_else(|| candle_core::Error::Msg(format!("timestep {timestep} not in schedule")))
+fn check_step(steps: usize, step: usize) -> candle_core::Result<()> {
+    if step < steps {
+        Ok(())
+    } else {
+        Err(candle_core::Error::Msg(format!(
+            "step index {step} out of range for schedule with {steps} steps"
+        )))
+    }
 }
 
 // Linear interpolation matching the reference scheduler's `interp`: piecewise
@@ -148,7 +175,7 @@ impl EulerAScheduler {
     }
 }
 
-impl Scheduler for EulerAScheduler {
+impl StepScheduler for EulerAScheduler {
     fn timesteps(&self) -> &[usize] {
         &self.timesteps
     }
@@ -157,18 +184,20 @@ impl Scheduler for EulerAScheduler {
         self.init_noise_sigma
     }
 
-    fn scale_model_input(&self, sample: Tensor, timestep: usize) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        sample / (self.sigmas[i] * self.sigmas[i] + 1.0).sqrt()
+    fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
+        check_step(self.timesteps.len(), step)?;
+        let sigma = self.sigmas[step];
+        sample / (sigma * sigma + 1.0).sqrt()
     }
 
     fn step(
         &mut self,
         model_output: &Tensor,
-        timestep: usize,
+        step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
+        check_step(self.timesteps.len(), step)?;
+        let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
 
@@ -192,16 +221,6 @@ impl Scheduler for EulerAScheduler {
         .to_dtype(prev_sample.dtype())?;
         self.step_count += 1;
         prev_sample + (noise * sigma_up)?
-    }
-
-    fn add_noise(
-        &self,
-        original: &Tensor,
-        noise: Tensor,
-        timestep: usize,
-    ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        original + (noise * self.sigmas[i])?
     }
 }
 
@@ -232,7 +251,7 @@ impl KarrasEulerAScheduler {
     }
 }
 
-impl Scheduler for KarrasEulerAScheduler {
+impl StepScheduler for KarrasEulerAScheduler {
     fn timesteps(&self) -> &[usize] {
         &self.timesteps
     }
@@ -241,18 +260,20 @@ impl Scheduler for KarrasEulerAScheduler {
         self.init_noise_sigma
     }
 
-    fn scale_model_input(&self, sample: Tensor, timestep: usize) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        sample / (self.sigmas[i] * self.sigmas[i] + 1.0).sqrt()
+    fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
+        check_step(self.timesteps.len(), step)?;
+        let sigma = self.sigmas[step];
+        sample / (sigma * sigma + 1.0).sqrt()
     }
 
     fn step(
         &mut self,
         model_output: &Tensor,
-        timestep: usize,
+        step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
+        check_step(self.timesteps.len(), step)?;
+        let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
 
@@ -276,16 +297,6 @@ impl Scheduler for KarrasEulerAScheduler {
         .to_dtype(prev_sample.dtype())?;
         self.step_count += 1;
         prev_sample + (noise * sigma_up)?
-    }
-
-    fn add_noise(
-        &self,
-        original: &Tensor,
-        noise: Tensor,
-        timestep: usize,
-    ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        original + (noise * self.sigmas[i])?
     }
 }
 
@@ -313,14 +324,14 @@ impl Dpm2mKarrasScheduler {
     }
 }
 
-impl Scheduler for Dpm2mKarrasScheduler {
+impl StepScheduler for Dpm2mKarrasScheduler {
     fn timesteps(&self) -> &[usize] {
         &self.timesteps
     }
 
-    fn scale_model_input(&self, sample: Tensor, timestep: usize) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        let sigma = self.sigmas[i];
+    fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
+        check_step(self.timesteps.len(), step)?;
+        let sigma = self.sigmas[step];
         sample / (sigma * sigma + 1.0).sqrt()
     }
 
@@ -332,10 +343,11 @@ impl Scheduler for Dpm2mKarrasScheduler {
     fn step(
         &mut self,
         model_output: &Tensor,
-        timestep: usize,
+        step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
+        check_step(self.timesteps.len(), step)?;
+        let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
 
@@ -369,16 +381,6 @@ impl Scheduler for Dpm2mKarrasScheduler {
 
         self.prev_denoised = Some(denoised);
         Ok(x_next)
-    }
-
-    fn add_noise(
-        &self,
-        original: &Tensor,
-        noise: Tensor,
-        timestep: usize,
-    ) -> candle_core::Result<Tensor> {
-        let i = timestep_index(&self.timesteps, timestep)?;
-        original + (noise * self.sigmas[i])?
     }
 }
 
@@ -460,6 +462,7 @@ mod tests {
             EulerAncestralDiscreteScheduler, EulerAncestralDiscreteSchedulerConfig,
         };
         use candle_transformers::models::stable_diffusion::schedulers::PredictionType;
+        use candle_transformers::models::stable_diffusion::schedulers::Scheduler as _;
 
         for n_steps in [1usize, 2, 4, 20] {
             let ours = EulerAScheduler::new(n_steps, 7).expect("scheduler");
@@ -480,10 +483,10 @@ mod tests {
 
             // scale_model_input is sample / sqrt(sigma^2 + 1); comparing it at
             // every step verifies the interpolated sigma table.
-            for &t in ours.timesteps().to_vec().iter() {
+            for (step, &t) in ours.timesteps().to_vec().iter().enumerate() {
                 let sample = Tensor::ones((1, 1, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
                 let a = ours
-                    .scale_model_input(sample.clone(), t)
+                    .scale_model_input(sample.clone(), step)
                     .expect("scale ours");
                 let b = reference
                     .scale_model_input(sample, t)
@@ -503,11 +506,12 @@ mod tests {
         }
     }
 
-    fn run_steps(mut scheduler: Box<dyn Scheduler>, sample: &Tensor) -> Vec<f32> {
+    fn run_steps(mut scheduler: Box<dyn StepScheduler>, sample: &Tensor) -> Vec<f32> {
         let zeros = Tensor::zeros_like(sample).expect("zeros");
         let mut cur = sample.clone();
-        for &t in scheduler.timesteps().to_vec().iter() {
-            cur = scheduler.step(&zeros, t, &cur).expect("step");
+        for step in 0..scheduler.timesteps().len() {
+            cur = scheduler.scale_model_input(cur, step).expect("scale");
+            cur = scheduler.step(&zeros, step, &cur).expect("step");
         }
         cur.flatten_all()
             .expect("flat")
@@ -532,6 +536,66 @@ mod tests {
         };
         assert_eq!(karras(7), karras(7));
         assert_ne!(karras(7), karras(8));
+    }
+
+    #[test]
+    fn karras_schedulers_step_by_index_with_duplicate_timesteps() {
+        let sample = Tensor::ones((1, 4, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
+
+        let karras = KarrasEulerAScheduler::new(2, 7).expect("scheduler");
+        assert_eq!(karras.timesteps().len(), 2);
+        assert_eq!(
+            karras.timesteps()[0],
+            karras.timesteps()[1],
+            "n_steps=2 must produce duplicate timesteps"
+        );
+        let out = run_steps(Box::new(karras), &sample);
+        assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+
+        let dpm = Dpm2mKarrasScheduler::new(2).expect("scheduler");
+        assert_eq!(dpm.timesteps().len(), 2);
+        assert_eq!(
+            dpm.timesteps()[0],
+            dpm.timesteps()[1],
+            "n_steps=2 must produce duplicate timesteps"
+        );
+        // Before the fix this indexed sigmas[usize::MAX] on the second step.
+        let out = run_steps(Box::new(dpm), &sample);
+        assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+    }
+
+    #[test]
+    fn every_step_count_survives_the_full_loop() {
+        let sample = Tensor::ones((1, 1, 1, 1), DType::F32, &Device::Cpu).expect("tensor");
+        for n_steps in 1usize..=1000 {
+            let karras = KarrasEulerAScheduler::new(n_steps, 1).expect("karras euler");
+            assert_eq!(karras.timesteps().len(), n_steps);
+            let out = run_steps(Box::new(karras), &sample);
+            assert!(out.iter().all(|v| v.is_finite()), "n_steps={n_steps}");
+
+            let dpm = Dpm2mKarrasScheduler::new(n_steps).expect("dpm2m");
+            assert_eq!(dpm.timesteps().len(), n_steps);
+            let out = run_steps(Box::new(dpm), &sample);
+            assert!(out.iter().all(|v| v.is_finite()), "n_steps={n_steps}");
+
+            let euler = EulerAScheduler::new(n_steps, 1).expect("euler a");
+            assert_eq!(euler.timesteps().len(), n_steps);
+            let out = run_steps(Box::new(euler), &sample);
+            assert!(out.iter().all(|v| v.is_finite()), "n_steps={n_steps}");
+        }
+    }
+
+    #[test]
+    fn step_index_out_of_range_is_an_error_not_a_panic() {
+        let sample = Tensor::ones((1, 1, 1, 1), DType::F32, &Device::Cpu).expect("tensor");
+        let zeros = Tensor::zeros_like(&sample).expect("zeros");
+        let mut dpm = Dpm2mKarrasScheduler::new(2).expect("dpm2m");
+        assert!(dpm.scale_model_input(sample.clone(), 2).is_err());
+        assert!(dpm.step(&zeros, 2, &sample).is_err());
+        let mut karras = KarrasEulerAScheduler::new(2, 1).expect("karras euler");
+        assert!(karras.step(&zeros, 2, &sample).is_err());
+        let mut euler = EulerAScheduler::new(2, 1).expect("euler a");
+        assert!(euler.step(&zeros, 2, &sample).is_err());
     }
 
     #[test]

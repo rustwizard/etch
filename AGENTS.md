@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-74 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+77 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -210,7 +210,7 @@ The two-phase split lets batch runs (`--seed-range`) load weights once instead o
 - Defaults: height 768, width 1024 (non-standard; SDXL spec is 1024×1024).
 - Default steps: 20.
 - Model source: `John6666/the-araminta-experiment-fv5-sdxl`, or a local diffusers directory via `--local-model`.
-- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`, all implemented in `src/schedulers.rs` (the library's Euler ancestral scheduler is replaced because its step noise cannot be seeded). Schedulers receive the seed at construction.
+- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`, all implemented in `src/schedulers.rs` (the library's Euler ancestral scheduler is replaced because its step noise cannot be seeded). Schedulers receive the seed at construction and implement the local `StepScheduler` trait, addressed by **step index** (see gotcha below).
 - Loads two text encoders (CLIP-1 ViT-L/14, CLIP-2 ViT-bigG) in **parallel threads** via `std::thread::scope` (use `--sequential-te` to load them one at a time and bound peak memory) and concatenates embeddings along hidden dim to 2048.
 - Supports LoRA for UNet and both text encoders (`--lora`, `--lora-scale`).
 - Loads the UNet architecture from the model's own `unet/config.json` (diffusers format) for both the plain and LoRA paths; only the VarBuilder differs (`StreamingBackend` vs `LazyLoraBackend`).
@@ -303,6 +303,7 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 
 ## Key gotchas
 
+- **Sampler steps are addressed by step index, not by timestep value** — Karras timesteps can repeat (for `n_steps=2` the schedule gives `sigmas=[σ,σ,0]`, `timesteps=[t,t]`), so looking up a schedule entry by timestep value picks the first match and mis-indexes later steps (DPM++ 2M panicked on `sigmas[i-1]`, Karras-Euler skipped the terminal sigma). `StepScheduler::scale_model_input`/`step` take the enumeration step index from the SDXL loop; the timestep value goes only to the UNet as conditioning. Out-of-range indices return an error.
 - **Seeding is host-side, not device-side** — `main.rs` no longer calls `Device::set_seed`. `src/noise.rs` derives every random tensor (initial latent and ancestral sampler noise) from the seed with a host `StdRng` and copies it to the compute device, which is what makes `--seed` work on the CPU and on GGUF runs. Do not add a `Tensor::randn(..., device)` call in a pipeline: it would silently ignore `--seed`. Samplers take the seed at construction (`EulerAScheduler::new(n_steps, seed)`) and derive per-step seeds with `noise::derive_seed`. Determinism is per backend and dtype: noise values are identical across backends, final images are not (BF16 vs F32).
 - **`metal + cuda` is a compile error** — a `compile_error!` guard in `src/device.rs` rejects builds with both GPU features enabled; pick exactly one backend.
 - **GGUF models force dtype=F32 and DiT on CPU** — quantized weights dequantize to F32; mixing BF16 tensors with F32 weights fails in matmul. The DiT also runs on CPU to avoid device mismatches and Metal OOM.
