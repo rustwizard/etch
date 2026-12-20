@@ -20,13 +20,6 @@
 
 ## 3. Архитектура и рефакторинг
 
-- [ ] **Убрать неподготовленное состояние из `Pipeline`**
-  Сейчас обе реализации хранят `Option<Prepared>`, а `generate(&Args)` можно
-  вызвать до `prepare` или передать аргументы, несовместимые с загруженными весами.
-  Сделать `prepare` возвращающим prepared pipeline, а в `generate` передавать
-  только per-image request (seed/output). Убрать клонирование полного `Args` для
-  каждого seed и runtime-проверки `pipeline not prepared`.
-
 - [ ] **Не создавать большой общий abstraction layer для FLUX и SDXL**
   Общие helpers стоит выделять только там, где совпадают инварианты: валидация
   output/tiling, JSONL metadata, завершение прогресса при ошибках. Text encoding,
@@ -37,12 +30,6 @@
 - [ ] **Добавить позицию в батче и итоговую сводку**
   Выводить `[current/total]` для каждого seed, а в конце — число успешных и
   неуспешных генераций, общее и среднее время. Прерванный батч отображать отдельно.
-
-- [ ] **Сделать JSONL пригодным для точного воспроизведения запуска**
-  Записывать эффективные `steps`, размеры и dtype вместо `null`/отсутствующих
-  значений; использовать CLI-имена моделей и scheduler'ов (`dev-gguf`,
-  `euler-a-karras`). Ошибка записи лога после сохранения изображения должна быть
-  warning, а не завершать оставшийся батч.
 
 - [ ] **Закрыть оставшиеся silently ignored комбинации флагов**
   Предупреждать о `--quantization` с полным FLUX, `--lora-scale` без `--lora`,
@@ -117,6 +104,21 @@
 
 ## Уже реализовано
 
+- [x] **P1-харденинг границ архитектуры** — PR #51.
+  Pipeline стал typestate: `prepare` потребляет неподготовленный билдер и возвращает
+  `Box<dyn PreparedPipeline>`, а `generate` принимает только `GenerateRequest { seed, output }`;
+  dimensions/steps/tiling/guidance/scheduler/dtype и веса живут в prepared-состоянии.
+  `main::process_seed` возвращает `Generated`/`Failed`/`Interrupted`: ошибки mkdir —
+  фейл конкретного seed, ошибки записи лога — только warning, прерывание — exit 130
+  без failure-записи; изображение пишется в короткий temp в той же директории и
+  переименовывается после успешного кодирования. FLUX CLIP обрезается до 77 токенов
+  с сохранением terminal EOS и паддингом EOS; `clip_encoding=v2` инвалидирует только
+  FLUX-кэш. JSONL schema v2: `manifest` с эффективными значениями, canonical
+  kebab-именами, `etch_version`, `noise_algorithm`, provenance весов с Hub snapshot
+  ревизиями (или local path), LoRA/`lora_scale`/`clip_skip` для SDXL и корректным
+  quantization только для Hub GGUF. Ключи embedding cache включают ревизии
+  tokenizer/config/encoder для FLUX и default SDXL (локальные модели — content digests).
+  Проверки: 98 unit + 1 integration, fmt, clippy default+metal, openspec strict.
 - [x] **Контекст ошибок HuggingFace Hub** — PR #49.
   `hub::fetch` принимает `repo_id` явно и оборачивает ошибку Hub контекстом
   `failed to fetch '<file>' from '<repo>'`, сохраняя исходную ошибку в cause-цепочке.
