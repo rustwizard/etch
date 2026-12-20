@@ -22,5 +22,17 @@
 ## 4. Docs and verification
 
 - [x] 4.1 Update AGENTS.md (Ctrl-C checkpoints, test count, CI) and the OpenSpec deltas.
-- [x] 4.2 Run fmt, clippy default+metal, `cargo test` (100 unit + 1 integration) and
+- [x] 4.2 Run fmt, clippy default+metal, `cargo test` (103 unit + 1 integration) and
   `openspec validate --all --strict`.
+
+## 5. Review round 1 follow-up
+
+- [x] 5.1 Trailing checkpoints: `signals::stage` around each fetch/load/tokenize/encode
+  (FLUX and SDXL, including `sdxl_clip_emb` between cond/uncond forwards),
+  `signals::run_steps` (pre-step + post-last-step), VAE trailing check after the last
+  tile, checks after VAE decode and before `save_image` in both pipelines.
+- [x] 5.2 Regression tests with injectable probes: stage cancel (before work, during
+  work → next stage does not start), run_steps cancel during the last/only step, VAE
+  cancel after the last tile.
+- [x] 5.3 Ctrl-C hint says "stopping at the next checkpoint"; specs/AGENTS updated;
+  new "Interrupt during the last step" scenario.

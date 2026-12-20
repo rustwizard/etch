@@ -30,6 +30,12 @@ press.
 - **THEN** the decoder stops before decoding the next tile, exits with code 130 and saves
   no partial image
 
+#### Scenario: Interrupt during the last step
+- **WHEN** Ctrl-C is pressed during the final denoising step, the last/only VAE tile, or a
+  non-tiled VAE decode
+- **THEN** the trailing checkpoint after that work still exits with code 130, saves no
+  image and writes no success or failure log entry
+
 #### Scenario: Single synchronous operation
 - **WHEN** Ctrl-C is pressed during a synchronous download or one model forward
 - **THEN** that operation is not interrupted; the stop happens at the next checkpoint, or

@@ -43,18 +43,26 @@ pub(crate) fn sdxl_clip_emb(
         Ok(Tensor::new(ids.as_slice(), ctx.device)?.unsqueeze(0)?)
     };
 
-    let vb = if let Some((lora_map, te_prefix, scale)) = lora {
-        let tensors = candle_core::safetensors::load(&weights, &Device::Cpu)?;
-        let (patched, applied) = lora::apply_te_lora(tensors, lora_map, te_prefix, scale)?;
-        if applied > 0 {
-            tracing::info!("TE LoRA ({te_prefix}): applied to {applied} layers");
-        }
-        VarBuilder::from_tensors(patched, ctx.dtype, ctx.device)
-    } else {
-        // SAFETY: file is owned by the HF cache or local model dir and not modified during inference.
-        unsafe { VarBuilder::from_mmaped_safetensors(&[weights], ctx.dtype, ctx.device)? }
-    };
-    let model = stable_diffusion::clip::ClipTextTransformer::new(vb, clip_config)?;
+    let model = crate::signals::stage(
+        "SDXL CLIP load",
+        || -> Result<stable_diffusion::clip::ClipTextTransformer> {
+            let vb = if let Some((lora_map, te_prefix, scale)) = lora {
+                let tensors = candle_core::safetensors::load(&weights, &Device::Cpu)?;
+                let (patched, applied) = lora::apply_te_lora(tensors, lora_map, te_prefix, scale)?;
+                if applied > 0 {
+                    tracing::info!("TE LoRA ({te_prefix}): applied to {applied} layers");
+                }
+                VarBuilder::from_tensors(patched, ctx.dtype, ctx.device)
+            } else {
+                // SAFETY: file is owned by the HF cache or local model dir and not modified during inference.
+                unsafe { VarBuilder::from_mmaped_safetensors(&[weights], ctx.dtype, ctx.device)? }
+            };
+            Ok(stable_diffusion::clip::ClipTextTransformer::new(
+                vb,
+                clip_config,
+            )?)
+        },
+    )?;
 
     let encode = |tokens: &Tensor| -> Result<Tensor> {
         if ctx.clip_skip <= 1 {
@@ -67,12 +75,16 @@ pub(crate) fn sdxl_clip_emb(
         }
     };
 
-    let cond = encode(&tokenize(ctx.prompt)?)?;
+    let cond_tokens = crate::signals::stage("SDXL CLIP tokenize", || tokenize(ctx.prompt))?;
+    let cond = crate::signals::stage("SDXL CLIP encode", || encode(&cond_tokens))?;
     let emb = if ctx.use_guide_scale {
-        let uncond = encode(&tokenize(ctx.uncond_prompt)?)?;
-        Tensor::cat(&[uncond, cond], 0)?
+        let uncond_tokens =
+            crate::signals::stage("SDXL CLIP tokenize", || tokenize(ctx.uncond_prompt))?;
+        // Checkpoint between the conditional and unconditional forwards.
+        let uncond = crate::signals::stage("SDXL CLIP encode", || encode(&uncond_tokens))?;
+        crate::signals::stage("SDXL CLIP encode", || Ok(Tensor::cat(&[uncond, cond], 0)?))?
     } else {
         cond
     };
-    Ok(emb.to_dtype(ctx.dtype)?)
+    crate::signals::stage("SDXL CLIP encode", || Ok(emb.to_dtype(ctx.dtype)?))
 }

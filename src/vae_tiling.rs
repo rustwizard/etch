@@ -147,6 +147,12 @@ fn tiled_decode_checked(
         y0 += stride;
     }
 
+    // A Ctrl-C received while the last tile was decoding has no next
+    // iteration to notice it: check once more before returning the output.
+    if should_stop() {
+        anyhow::bail!("interrupted by user (VAE tile decode)");
+    }
+
     // Every output pixel is covered by at least one tile whose feather ramp
     // is strictly positive (see `tile_weight`), so the divisor never vanishes.
     Ok(output.broadcast_div(&weight_sum)?)
@@ -303,6 +309,48 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(decoded.get(), 0, "no tile may decode once cancelled");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_after_the_last_tile_is_reported() -> Result<()> {
+        let device = Device::Cpu;
+        let latent = Tensor::zeros((1, 3, 8, 8), DType::F32, &device)?;
+        // tile_size=4, overlap=2, latent 8x8 -> stride 2 -> 4x4 = 16 tiles.
+        let total = {
+            let mut n = 0;
+            for _ in (0..8).step_by(2) {
+                for _ in (0..8).step_by(2) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let decoded = std::cell::Cell::new(0usize);
+        let stop = std::cell::Cell::new(false);
+        let err = tiled_decode_checked(
+            &latent,
+            4,
+            2,
+            8,
+            8,
+            |t| {
+                decoded.set(decoded.get() + 1);
+                stop.set(decoded.get() == total);
+                Ok(t.clone())
+            },
+            || stop.get(),
+        )
+        .expect_err("a cancel during the last tile must not be lost");
+        assert!(
+            format!("{err:#}").contains("interrupted by user"),
+            "{err:#}"
+        );
+        assert_eq!(
+            decoded.get(),
+            total,
+            "all tiles ran, the trailing check fired"
+        );
         Ok(())
     }
 }

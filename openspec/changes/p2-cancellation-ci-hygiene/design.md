@@ -16,6 +16,15 @@ signed architecture consensus.
   through the existing `SeedOutcome::Interrupted` boundary. `tiled_decode` delegates to
   `tiled_decode_checked` with an injectable probe so a unit test can cancel after the
   first tile without touching the process-wide flag.
+- **Trailing checks (review round 1)**: every synchronous stage is wrapped in
+  `signals::stage` (check before and after the work), so downloads are checked one by one
+  and a load cancel cannot be followed by tokenize/encode. T5/CLIP loading, tokenization
+  and encoding are separate stages; `sdxl_clip_emb` checks after load, between the
+  conditional and unconditional forwards and after encoding. The denoising loops use
+  `signals::run_steps`, which checks before every step and once after the last step;
+  `tiled_decode` checks after the last tile, and both pipelines check after the VAE decode
+  and immediately before `save_image`. Without these trailing checks a Ctrl-C during the
+  final forward/or decode was lost: the image was saved and the run exited 0.
 - **Uninterruptible single operations**: downloads and one model forward stay synchronous;
   the second Ctrl-C exits immediately, as documented in AGENTS.md and the spec.
 - **Metal CI job**: add a `metal-check` job (`macos-latest`, `cargo check --features
