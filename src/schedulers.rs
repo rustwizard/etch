@@ -7,6 +7,17 @@ use candle_core::Tensor;
 /// (`0..timesteps().len()`), not the timestep value. Timesteps are only model
 /// conditioning inputs and may repeat (e.g. `n_steps = 2` produces `[t, t]`),
 /// so they must never be used to look up a schedule position.
+///
+/// # Statefulness
+///
+/// `step` advances per-scheduler state: the ancestral samplers consume a
+/// per-call `step_count` to derive their noise, and `Dpm2mKarrasScheduler`
+/// keeps the previous denoised estimate for its 2nd-order correction. Call
+/// `step` exactly once per index, in increasing order, and after any
+/// `scale_model_input` call for that step. `scale_model_input` is stateless
+/// and must receive the unscaled sample (as `generate_sdxl` does); `step`
+/// also receives the unscaled sample, while the model consumes the scaled
+/// input.
 pub trait StepScheduler {
     /// Conditioning timestep for each step, in order.
     fn timesteps(&self) -> &[usize];
@@ -185,7 +196,7 @@ impl StepScheduler for EulerAScheduler {
     }
 
     fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let sigma = self.sigmas[step];
         sample / (sigma * sigma + 1.0).sqrt()
     }
@@ -196,7 +207,7 @@ impl StepScheduler for EulerAScheduler {
         step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
@@ -261,7 +272,7 @@ impl StepScheduler for KarrasEulerAScheduler {
     }
 
     fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let sigma = self.sigmas[step];
         sample / (sigma * sigma + 1.0).sqrt()
     }
@@ -272,7 +283,7 @@ impl StepScheduler for KarrasEulerAScheduler {
         step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
@@ -330,7 +341,7 @@ impl StepScheduler for Dpm2mKarrasScheduler {
     }
 
     fn scale_model_input(&self, sample: Tensor, step: usize) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let sigma = self.sigmas[step];
         sample / (sigma * sigma + 1.0).sqrt()
     }
@@ -346,7 +357,7 @@ impl StepScheduler for Dpm2mKarrasScheduler {
         step: usize,
         sample: &Tensor,
     ) -> candle_core::Result<Tensor> {
-        check_step(self.timesteps.len(), step)?;
+        check_step(self.sigmas.len().saturating_sub(1), step)?;
         let i = step;
         let sigma_from = self.sigmas[i];
         let sigma_to = self.sigmas[i + 1];
@@ -506,17 +517,29 @@ mod tests {
         }
     }
 
-    fn run_steps(mut scheduler: Box<dyn StepScheduler>, sample: &Tensor) -> Vec<f32> {
-        let zeros = Tensor::zeros_like(sample).expect("zeros");
+    /// Mirrors the production loop in `generate_sdxl`: the model consumes the
+    /// scaled input, while `step` receives the unscaled sample.
+    fn run_steps_with_output(
+        mut scheduler: Box<dyn StepScheduler>,
+        sample: &Tensor,
+        model_output: &Tensor,
+    ) -> Vec<f32> {
         let mut cur = sample.clone();
         for step in 0..scheduler.timesteps().len() {
-            cur = scheduler.scale_model_input(cur, step).expect("scale");
-            cur = scheduler.step(&zeros, step, &cur).expect("step");
+            let _model_input = scheduler
+                .scale_model_input(cur.clone(), step)
+                .expect("scale");
+            cur = scheduler.step(model_output, step, &cur).expect("step");
         }
         cur.flatten_all()
             .expect("flat")
             .to_vec1::<f32>()
             .expect("vec")
+    }
+
+    fn run_steps(scheduler: Box<dyn StepScheduler>, sample: &Tensor) -> Vec<f32> {
+        let zeros = Tensor::zeros_like(sample).expect("zeros");
+        run_steps_with_output(scheduler, sample, &zeros)
     }
 
     #[test]
@@ -540,7 +563,11 @@ mod tests {
 
     #[test]
     fn karras_schedulers_step_by_index_with_duplicate_timesteps() {
-        let sample = Tensor::ones((1, 4, 2, 2), DType::F32, &Device::Cpu).expect("tensor");
+        let dev = Device::Cpu;
+        let sample = Tensor::ones((1, 4, 2, 2), DType::F32, &dev).expect("tensor");
+        // A nonzero model output makes the old timestep lookup observably
+        // different: with zeros both the old and new samplers return 1.0.
+        let model_output = Tensor::ones((1, 4, 2, 2), DType::F32, &dev).expect("tensor");
 
         let karras = KarrasEulerAScheduler::new(2, 7).expect("scheduler");
         assert_eq!(karras.timesteps().len(), 2);
@@ -549,8 +576,29 @@ mod tests {
             karras.timesteps()[1],
             "n_steps=2 must produce duplicate timesteps"
         );
-        let out = run_steps(Box::new(karras), &sample);
+        assert_eq!(karras.sigmas.len(), 3);
+        assert_eq!(karras.sigmas[0], karras.sigmas[1]);
+        let sigma = karras.sigmas[0];
+        let out = run_steps_with_output(Box::new(karras), &sample, &model_output);
+        // Step 0 is a σ→σ no-op; step 1 applies the terminal σ→0. With
+        // sample=1 and model_output=1 the final latent is 1−σ ≈ −0.62369208
+        // (the buggy timestep lookup collapsed step 1 onto step 0 and left 1.0).
         assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+        for v in &out {
+            assert!(
+                (*v - (1.0 - sigma) as f32).abs() < 1e-5,
+                "Karras-Euler n=2 final {v} != 1-σ={}",
+                1.0 - sigma
+            );
+        }
+        assert!((sigma - 1.6236920815).abs() < 1e-6, "sigma={sigma}");
+        // Explicit known values from the review: 1−σ = −0.6236920815.
+        let expected = (1.0f64 - 1.6236920815) as f32;
+        assert!(
+            (out[0] - expected).abs() < 1e-5,
+            "out={} expected={expected}",
+            out[0]
+        );
 
         let dpm = Dpm2mKarrasScheduler::new(2).expect("scheduler");
         assert_eq!(dpm.timesteps().len(), 2);
@@ -560,8 +608,78 @@ mod tests {
             "n_steps=2 must produce duplicate timesteps"
         );
         // Before the fix this indexed sigmas[usize::MAX] on the second step.
-        let out = run_steps(Box::new(dpm), &sample);
+        let out = run_steps_with_output(Box::new(dpm), &sample, &model_output);
         assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+        for v in &out {
+            assert!(
+                (*v - (1.0 - sigma) as f32).abs() < 1e-5,
+                "DPM++ 2M n=2 final {v} != 1-σ"
+            );
+        }
+    }
+
+    #[test]
+    fn karras_scale_model_input_respects_step_index_on_duplicate_timesteps() {
+        // n_steps=143 has timesteps[140] == timesteps[141] (both 8) but
+        // sigmas[140] != sigmas[141]; a value lookup would scale both by
+        // sigmas[140].
+        let dev = Device::Cpu;
+        let sample = Tensor::ones((1, 1, 1, 1), DType::F32, &dev).expect("tensor");
+        let karras = KarrasEulerAScheduler::new(143, 7).expect("karras scheduler");
+        assert_eq!(karras.timesteps()[140], karras.timesteps()[141]);
+        assert_ne!(karras.sigmas[140], karras.sigmas[141]);
+        let s140 = karras.sigmas[140];
+        let s141 = karras.sigmas[141];
+        let expect = |sigma: f64| (1.0f64 / (sigma * sigma + 1.0).sqrt()) as f32;
+
+        let a = karras
+            .scale_model_input(sample.clone(), 140)
+            .expect("scale 140")
+            .flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec")[0];
+        let b = karras
+            .scale_model_input(sample.clone(), 141)
+            .expect("scale 141")
+            .flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec")[0];
+        assert!(
+            (a - expect(s140)).abs() < 1e-5,
+            "a={a} expect={}",
+            expect(s140)
+        );
+        assert!(
+            (b - expect(s141)).abs() < 1e-5,
+            "b={b} expect={}",
+            expect(s141)
+        );
+        assert!((a - 0.995902).abs() < 1e-5, "n=143 step 140 scale a={a}");
+        assert!((b - 0.996233).abs() < 1e-5, "n=143 step 141 scale b={b}");
+        assert!((a - b).abs() > 1e-4, "a={a} b={b} must differ");
+
+        let dpm = Dpm2mKarrasScheduler::new(143).expect("dpm2m scheduler");
+        assert_eq!(dpm.timesteps()[140], dpm.timesteps()[141]);
+        assert_ne!(dpm.sigmas[140], dpm.sigmas[141]);
+        let c = dpm
+            .scale_model_input(sample.clone(), 140)
+            .expect("dpm scale 140")
+            .flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec")[0];
+        let d = dpm
+            .scale_model_input(sample, 141)
+            .expect("dpm scale 141")
+            .flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec")[0];
+        assert!((c - expect(s140)).abs() < 1e-5, "c={c}");
+        assert!((d - expect(s141)).abs() < 1e-5, "d={d}");
+        assert!((c - d).abs() > 1e-4, "c={c} d={d} must differ");
     }
 
     #[test]

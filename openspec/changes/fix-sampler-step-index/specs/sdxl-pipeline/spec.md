@@ -10,8 +10,10 @@ only be used as the conditioning input to the UNet.
 #### Scenario: Two-step Karras schedule with duplicate timesteps
 - **WHEN** `etch --model araminta --scheduler euler-a-karras --n-steps 2` or
   `--scheduler dpm2m-karras --n-steps 2` runs with any seed
-- **THEN** both steps are applied without panic, the first step advances the schedule and
-  the terminal sigma 0 is reached
+- **THEN** both indexed steps are applied without panic: the duplicate timestep values
+  `[t, t]` do not collapse the second step onto the first, and the last step applies the
+  terminal `σ=0` transition (for Karras-Euler the first step is the σ→σ no-op defined by
+  the schedule)
 
 #### Scenario: Any permitted step count
 - **WHEN** any sampler runs with any `n_steps` in 1..=1000

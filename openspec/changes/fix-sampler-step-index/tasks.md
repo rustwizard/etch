@@ -14,3 +14,12 @@
 - [x] 2.2 Verify `cargo fmt --check`, `cargo clippy -- -D warnings`,
   `cargo clippy --features metal -- -D warnings`, `cargo test` and
   `openspec validate --all --strict`.
+
+## 3. Review follow-up
+
+- [x] 3.1 Rework the test driver to the production dataflow (scale only the model input,
+  step receives the unscaled sample), add nonzero-model-output assertions with the
+  numeric terminal value `1−σ` (Karras-Euler `n=2`) and a `scale_model_input` check on
+  duplicate timesteps with different sigmas (`n=143`, steps 140/141).
+- [x] 3.2 Document `StepScheduler` statefulness, bound-check against `sigmas`, fix the
+  AGENTS seed-at-construction wording for DPM and the spec `n=2` scenario wording.

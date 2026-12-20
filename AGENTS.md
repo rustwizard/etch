@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-77 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+78 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -210,7 +210,7 @@ The two-phase split lets batch runs (`--seed-range`) load weights once instead o
 - Defaults: height 768, width 1024 (non-standard; SDXL spec is 1024×1024).
 - Default steps: 20.
 - Model source: `John6666/the-araminta-experiment-fv5-sdxl`, or a local diffusers directory via `--local-model`.
-- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`, all implemented in `src/schedulers.rs` (the library's Euler ancestral scheduler is replaced because its step noise cannot be seeded). Schedulers receive the seed at construction and implement the local `StepScheduler` trait, addressed by **step index** (see gotcha below).
+- Schedulers: `euler-a`, `euler-a-karras`, `dpm2m-karras`, all implemented in `src/schedulers.rs` (the library's Euler ancestral scheduler is replaced because its step noise cannot be seeded). The ancestral samplers receive the seed at construction (`EulerAScheduler`, `KarrasEulerAScheduler`); `Dpm2mKarrasScheduler` is deterministic without a seed. All three implement the local `StepScheduler` trait, addressed by **step index** (see gotcha below).
 - Loads two text encoders (CLIP-1 ViT-L/14, CLIP-2 ViT-bigG) in **parallel threads** via `std::thread::scope` (use `--sequential-te` to load them one at a time and bound peak memory) and concatenates embeddings along hidden dim to 2048.
 - Supports LoRA for UNet and both text encoders (`--lora`, `--lora-scale`).
 - Loads the UNet architecture from the model's own `unet/config.json` (diffusers format) for both the plain and LoRA paths; only the VarBuilder differs (`StreamingBackend` vs `LazyLoraBackend`).
