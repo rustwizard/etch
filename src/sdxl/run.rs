@@ -1,5 +1,7 @@
 use crate::cache::{CacheKey, EmbeddingCache};
 use crate::cli::{Args, SamplerType};
+use crate::manifest::WeightSource;
+use crate::pipeline::{GenerateRequest, Pipeline, PreparedDescription, PreparedPipeline};
 use crate::schedulers::{
     Dpm2mKarrasScheduler, EulerAScheduler, KarrasEulerAScheduler, StepScheduler,
 };
@@ -15,7 +17,12 @@ use tracing::info;
 /// Build the embedding cache key. Called only when the cache is enabled: the
 /// LoRA and `--local-model` digests hash entire weight files, which would be
 /// pure overhead on a `--no-cache` run.
-fn embedding_cache_key(args: &Args, dtype: DType, use_guide_scale: bool) -> Result<CacheKey> {
+fn embedding_cache_key_parts(
+    args: &Args,
+    dtype: DType,
+    use_guide_scale: bool,
+    remote_identities: &[String],
+) -> Result<Vec<String>> {
     // Embeddings depend on the LoRA file contents, not just its path: a
     // file replaced at the same path must not reuse stale embeddings.
     let lora_key = if let Some(p) = &args.lora {
@@ -58,26 +65,56 @@ fn embedding_cache_key(args: &Args, dtype: DType, use_guide_scale: bool) -> Resu
     // different configuration collide (e.g. batch-1 emb fed to a batch-2 run).
     let cfg_key = if use_guide_scale { "cfg2" } else { "cfg1" };
     let dtype_key = format!("{dtype:?}");
-    let parts: Vec<&str> = {
-        let mut v: Vec<&str> = vec![
-            "sdxl",
-            &args.prompt,
-            &args.uncond_prompt,
-            cfg_key,
-            &dtype_key,
-        ];
-        if let Some(ref lk) = local_key {
-            v.push(lk);
-        }
-        if let Some(ref lk) = lora_key {
-            v.push(lk);
-        }
-        if let Some(ref cs) = clip_skip_key {
-            v.push(cs);
-        }
-        v
-    };
-    Ok(CacheKey::from_parts(&parts))
+    // Deliberately no FLUX encoding-version parts here: the FLUX CLIP bump
+    // must not invalidate SDXL entries.
+    let mut parts: Vec<String> = vec![
+        "sdxl".to_string(),
+        args.prompt.clone(),
+        args.uncond_prompt.clone(),
+        cfg_key.to_string(),
+        dtype_key,
+    ];
+    if let Some(lk) = local_key {
+        parts.push(lk);
+    }
+    if let Some(lk) = lora_key {
+        parts.push(lk);
+    }
+    if let Some(cs) = clip_skip_key {
+        parts.push(cs);
+    }
+    parts.extend(remote_identities.iter().cloned());
+    Ok(parts)
+}
+
+/// Build the embedding cache key. Called only when the cache is enabled: the
+/// LoRA and `--local-model` digests hash entire weight files, which would be
+/// pure overhead on a `--no-cache` run.
+fn embedding_cache_key(
+    args: &Args,
+    dtype: DType,
+    use_guide_scale: bool,
+    remote_identities: &[String],
+) -> Result<CacheKey> {
+    let parts = embedding_cache_key_parts(args, dtype, use_guide_scale, remote_identities)?;
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Ok(CacheKey::from_parts(&refs))
+}
+
+/// Identity parts for the SDXL embedding cache key: the Hub snapshot
+/// revisions of both tokenizers and both text encoders, in a fixed order.
+fn remote_encoder_identities(
+    tokenizer_1: &std::path::Path,
+    tokenizer_2: &std::path::Path,
+    text_encoder_1: &std::path::Path,
+    text_encoder_2: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        crate::hub::cache_identity(tokenizer_1),
+        crate::hub::cache_identity(tokenizer_2),
+        crate::hub::cache_identity(text_encoder_1),
+        crate::hub::cache_identity(text_encoder_2),
+    ]
 }
 
 use super::clip::{ClipEmbedCtx, sdxl_clip_emb};
@@ -88,6 +125,8 @@ struct SdxlPrepared {
     height: usize,
     width: usize,
     n_steps: usize,
+    vae_tile_size: usize,
+    vae_tile_overlap: usize,
     guidance_scale: f64,
     use_guide_scale: bool,
     scheduler_type: SamplerType,
@@ -95,28 +134,45 @@ struct SdxlPrepared {
     dtype: DType,
     vae_device: Device,
     vae_scale: f64,
+    lora_scale: f64,
+    clip_skip: usize,
     text_embeddings: Tensor,
     unet: unet_2d::UNet2DConditionModel,
     vae: stable_diffusion::vae::AutoEncoderKL,
+    weights: Vec<WeightSource>,
 }
 
-#[derive(Default)]
-pub struct SdxlPipeline {
-    prepared: Option<SdxlPrepared>,
+/// Unprepared SDXL builder; `prepare` consumes it and returns a prepared
+/// pipeline, so the compiler prevents generating with unloaded weights.
+pub struct SdxlPipeline;
+
+impl Pipeline for SdxlPipeline {
+    fn prepare(
+        self: Box<Self>,
+        args: &Args,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Box<dyn PreparedPipeline>> {
+        Ok(Box::new(prepare_sdxl(args, device, dtype)?))
+    }
 }
 
-impl crate::pipeline::Pipeline for SdxlPipeline {
-    fn prepare(&mut self, args: &Args, device: &Device, dtype: DType) -> Result<()> {
-        self.prepared = Some(prepare_sdxl(args, device, dtype)?);
-        Ok(())
+impl PreparedPipeline for SdxlPrepared {
+    fn generate(&self, request: &GenerateRequest) -> Result<()> {
+        generate_sdxl(self, request)
     }
 
-    fn generate(&self, args: &Args) -> Result<()> {
-        let p = self
-            .prepared
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("SDXL pipeline not prepared"))?;
-        generate_sdxl(p, args)
+    fn description(&self) -> PreparedDescription {
+        PreparedDescription {
+            height: self.height,
+            width: self.width,
+            steps: self.n_steps,
+            dtype: self.dtype,
+            quantization: None,
+            lora_scale: Some(self.lora_scale),
+            clip_skip: Some(self.clip_skip),
+            weights: self.weights.clone(),
+        }
     }
 }
 
@@ -133,21 +189,10 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         width / 8,
     )?;
     let n_steps = args.n_steps.unwrap_or(20);
+    // Guidance, LoRA-scale and clip-skip bounds were already validated by
+    // cli::validate_args before any weights load; the resolved values are
+    // stored on the prepared pipeline and never re-read from Args.
     let guidance_scale = args.guidance_scale;
-    anyhow::ensure!(
-        guidance_scale.is_finite() && guidance_scale > 0.0 && guidance_scale <= 100.0,
-        "--guidance-scale must be a finite number in 0.0–100.0, got {guidance_scale}"
-    );
-    anyhow::ensure!(
-        (0.0..=1.0).contains(&args.lora_scale),
-        "--lora-scale must be in 0.0–1.0, got {}",
-        args.lora_scale
-    );
-    anyhow::ensure!(
-        (1..=12).contains(&args.clip_skip),
-        "--clip-skip must be in 1–12, got {}",
-        args.clip_skip
-    );
     let use_guide_scale = guidance_scale > 1.0;
 
     let api = crate::hub::client()?;
@@ -167,34 +212,91 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     let sd_config = stable_diffusion::StableDiffusionConfig::sdxl(None, Some(height), Some(width));
 
+    // Resolve tokenizer and text-encoder files up front: their identity is
+    // part of the embedding cache key, and the same paths are reused for
+    // loading and provenance.
+    let mut weights: Vec<WeightSource> = Vec::new();
+    let is_local = args.local_model.is_some();
+    let model_repo_opt = (!is_local).then_some(model_repo_id);
+
     // Tokenizer 1: from local dir or CLIP HF repo
-    let tok1 = {
-        let path = match &args.local_model {
-            Some(dir) => std::path::PathBuf::from(dir).join("tokenizer/tokenizer.json"),
-            None => {
-                let repo_id = "openai/clip-vit-large-patch14";
-                let repo = api.model(repo_id.to_string());
-                crate::hub::fetch(repo_id, &repo, "tokenizer.json")?
-            }
-        };
-        Tokenizer::from_file(path).map_err(E::msg)?
+    let tok1_path = match &args.local_model {
+        Some(dir) => std::path::PathBuf::from(dir).join("tokenizer/tokenizer.json"),
+        None => {
+            let repo_id = "openai/clip-vit-large-patch14";
+            let repo = api.model(repo_id.to_string());
+            let (path, source) =
+                crate::hub::fetch_source("tokenizer_1", repo_id, &repo, "tokenizer.json")?;
+            weights.push(source);
+            path
+        }
     };
+    if is_local {
+        weights.push(crate::hub::source_for_path(
+            "tokenizer_1",
+            None,
+            "tokenizer.json",
+            &tok1_path,
+        ));
+    }
 
     // Tokenizer 2: from local dir or OpenCLIP HF repo
-    let tok2 = {
-        let path = match &args.local_model {
-            Some(dir) => std::path::PathBuf::from(dir).join("tokenizer_2/tokenizer.json"),
-            None => {
-                let repo_id = "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k";
-                let repo = api.model(repo_id.to_string());
-                crate::hub::fetch(repo_id, &repo, "tokenizer.json")?
-            }
-        };
-        Tokenizer::from_file(path).map_err(E::msg)?
+    let tok2_path = match &args.local_model {
+        Some(dir) => std::path::PathBuf::from(dir).join("tokenizer_2/tokenizer.json"),
+        None => {
+            let repo_id = "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k";
+            let repo = api.model(repo_id.to_string());
+            let (path, source) =
+                crate::hub::fetch_source("tokenizer_2", repo_id, &repo, "tokenizer.json")?;
+            weights.push(source);
+            path
+        }
     };
+    if is_local {
+        weights.push(crate::hub::source_for_path(
+            "tokenizer_2",
+            None,
+            "tokenizer_2/tokenizer.json",
+            &tok2_path,
+        ));
+    }
+
+    let te1_path = model_file("text_encoder/model.safetensors")?;
+    weights.push(crate::hub::source_for_path(
+        "text_encoder_1",
+        model_repo_opt,
+        "text_encoder/model.safetensors",
+        &te1_path,
+    ));
+    let te2_path = model_file("text_encoder_2/model.safetensors")?;
+    weights.push(crate::hub::source_for_path(
+        "text_encoder_2",
+        model_repo_opt,
+        "text_encoder_2/model.safetensors",
+        &te2_path,
+    ));
+    // For the default (remote) model the resolved snapshot revisions of the
+    // tokenizers and text encoders are part of the embedding cache key. Local
+    // models already contribute content digests via `local_key`.
+    let remote_identities: Vec<String> = if is_local {
+        Vec::new()
+    } else {
+        remote_encoder_identities(&tok1_path, &tok2_path, &te1_path, &te2_path)
+    };
+
+    let tok1 = Tokenizer::from_file(&tok1_path).map_err(E::msg)?;
+    let tok2 = Tokenizer::from_file(&tok2_path).map_err(E::msg)?;
 
     // Load LoRA weights once; shared across UNet and both text encoders.
     let lora_map: Option<std::sync::Arc<HashMap<String, Tensor>>> = if let Some(p) = &args.lora {
+        // The adapter is part of the effective run: record its path alongside
+        // the LoRA scale/clip skip in the manifest so runs differ visibly.
+        weights.push(crate::hub::source_for_path(
+            "lora",
+            None,
+            p,
+            std::path::Path::new(p),
+        ));
         info!("Loading LoRA: {p} (scale {})", args.lora_scale);
         let map = candle_core::safetensors::load(p, &Device::Cpu)?;
         anyhow::ensure!(
@@ -213,7 +315,12 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
             info!("Embedding cache disabled by --no-cache");
         }
         let cache_key = if cache.is_some() {
-            Some(embedding_cache_key(args, dtype, use_guide_scale)?)
+            Some(embedding_cache_key(
+                args,
+                dtype,
+                use_guide_scale,
+                &remote_identities,
+            )?)
         } else {
             None
         };
@@ -249,11 +356,9 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
                 .clip2
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("SDXL config missing clip2"))?;
-            // Resolve both weight paths up front (cheap on an HF cache hit),
-            // then load and encode the two encoders — in parallel by default,
-            // sequentially with --sequential-te to bound peak memory.
-            let te1_path = model_file("text_encoder/model.safetensors")?;
-            let te2_path = model_file("text_encoder_2/model.safetensors")?;
+            // Load and encode the two encoders — in parallel by default,
+            // sequentially with --sequential-te to bound peak memory. Their
+            // paths were already resolved above (and are part of the key).
             let lora1 = lora_map
                 .as_ref()
                 .map(|m| (m.as_ref(), "lora_te1_", args.lora_scale));
@@ -305,8 +410,21 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         // Architecture comes from the model's own diffusers config, for both
         // the LoRA and the plain path — a hardcoded SDXL-base layout would
         // silently mis-build any local model with a different UNet.
-        let unet_cfg = config::load_unet_config(&model_file("unet/config.json")?)?;
+        let unet_cfg_path = model_file("unet/config.json")?;
+        weights.push(crate::hub::source_for_path(
+            "unet_config",
+            model_repo_opt,
+            "unet/config.json",
+            &unet_cfg_path,
+        ));
+        let unet_cfg = config::load_unet_config(&unet_cfg_path)?;
         let unet_weights = model_file("unet/diffusion_pytorch_model.safetensors")?;
+        weights.push(crate::hub::source_for_path(
+            "unet_weights",
+            model_repo_opt,
+            "unet/diffusion_pytorch_model.safetensors",
+            &unet_weights,
+        ));
         crate::hub::log_model_size(&unet_weights, "UNet");
         let build = |vb: VarBuilder| {
             unet_2d::UNet2DConditionModel::new(
@@ -364,6 +482,12 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         device.clone()
     };
     let vae_path = model_file("vae/diffusion_pytorch_model.safetensors")?;
+    weights.push(crate::hub::source_for_path(
+        "vae",
+        model_repo_opt,
+        "vae/diffusion_pytorch_model.safetensors",
+        &vae_path,
+    ));
     crate::hub::log_model_size(&vae_path, "VAE");
     let vae = sd_config.build_vae(vae_path, &vae_device, DType::F32)?;
 
@@ -377,6 +501,8 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         height,
         width,
         n_steps,
+        vae_tile_size: args.vae_tile_size,
+        vae_tile_overlap: args.vae_tile_overlap,
         guidance_scale,
         use_guide_scale,
         scheduler_type: args.scheduler,
@@ -384,16 +510,17 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         dtype,
         vae_device,
         vae_scale: 0.18215f64,
+        lora_scale: args.lora_scale,
+        clip_skip: args.clip_skip,
         text_embeddings,
         unet,
         vae,
+        weights,
     })
 }
 
-fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
-    let seed = args
-        .seed
-        .ok_or_else(|| anyhow::anyhow!("seed set before generate"))?;
+fn generate_sdxl(p: &SdxlPrepared, request: &GenerateRequest) -> Result<()> {
+    let seed = request.seed;
     let mut scheduler: Box<dyn StepScheduler> = match p.scheduler_type {
         SamplerType::EulerA => Box::new(EulerAScheduler::new(p.n_steps, seed)?),
         SamplerType::EulerAKarras => Box::new(KarrasEulerAScheduler::new(p.n_steps, seed)?),
@@ -439,9 +566,9 @@ fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
 
     let latents = latents.to_device(&p.vae_device)?;
     let latents_f32 = (latents.to_dtype(DType::F32)? / p.vae_scale)?;
-    let img = if args.vae_tile_size > 0 {
-        let tile_size = args.vae_tile_size;
-        let overlap = args.vae_tile_overlap;
+    let img = if p.vae_tile_size > 0 {
+        let tile_size = p.vae_tile_size;
+        let overlap = p.vae_tile_overlap;
         tracing::info!("Tiled VAE decode: tile={tile_size} overlap={overlap} (latent px)");
         crate::vae_tiling::tiled_decode(
             &latents_f32,
@@ -457,8 +584,67 @@ fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
     let img = img.to_device(&Device::Cpu)?;
     let img = ((img / 2.)? + 0.5)?.clamp(0f32, 1f32)?;
     let img = (img * 255.)?.to_dtype(DType::U8)?;
-    let out = args.output.as_deref().expect("output set in main");
+    let out = request.output.as_str();
     image::save_image(&img.i(0)?, out)?;
     info!("Saved to {out}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn remote_args() -> Args {
+        Args::parse_from(["etch", "--model", "araminta"])
+    }
+
+    fn snap(rev: &str, file: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("/cache/models--org--name/snapshots/{rev}/{file}"))
+    }
+
+    fn identities_for(revisions: [&str; 4]) -> Vec<String> {
+        remote_encoder_identities(
+            &snap(revisions[0], "tokenizer.json"),
+            &snap(revisions[1], "tokenizer.json"),
+            &snap(revisions[2], "model.safetensors"),
+            &snap(revisions[3], "model.safetensors"),
+        )
+    }
+
+    #[test]
+    fn remote_encoder_identity_positions_all_change_the_embedding_cache_key() {
+        let args = remote_args();
+        let base = ["aaa"; 4];
+        let base_identities = identities_for(base);
+        let base_key = embedding_cache_key(&args, DType::F32, true, &base_identities).expect("key");
+        for i in 0..4 {
+            let mut revisions = base;
+            revisions[i] = "bbb";
+            let identities = identities_for(revisions);
+            assert_ne!(identities, base_identities, "artifact {i} identity changed");
+            let key = embedding_cache_key(&args, DType::F32, true, &identities).expect("key");
+            assert_ne!(
+                base_key.hex(),
+                key.hex(),
+                "artifact {i} must change the key"
+            );
+        }
+    }
+
+    #[test]
+    fn sdxl_key_parts_do_not_include_flux_encoding_versions() {
+        let args = remote_args();
+        let ids = vec!["rev:a".to_string(); 4];
+        let parts = embedding_cache_key_parts(&args, DType::F32, true, &ids).expect("parts");
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.starts_with("clip_encoding=") && !p.starts_with("t5_encoding=")),
+            "FLUX-only encoding versions leaked into the SDXL key: {parts:?}"
+        );
+        let a = embedding_cache_key(&args, DType::F32, true, &ids).expect("key a");
+        let b = embedding_cache_key(&args, DType::F32, true, &ids).expect("key b");
+        assert_eq!(a.hex(), b.hex(), "key must be deterministic");
+    }
 }

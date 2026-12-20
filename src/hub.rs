@@ -1,6 +1,7 @@
+use crate::manifest::WeightSource;
 use anyhow::Result;
 use hf_hub::api::sync::{ApiError, ApiRepo};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Appended to fetch errors caused by a gated or private repository.
 const AUTH_HINT: &str =
@@ -37,6 +38,52 @@ pub fn fetch(repo_id: &str, repo: &ApiRepo, filename: &str) -> Result<PathBuf> {
     tracing::info!("Fetching {filename}...");
     repo.get(filename)
         .map_err(|e| contextualize(e, repo_id, filename))
+}
+
+/// Snapshot revision (commit sha) for a file returned from hf-hub's cache.
+///
+/// hf-hub stores cached files at `.../snapshots/<commit>/<file>` (with a
+/// symlink to the blob), so the commit is available without a network call.
+/// Returns `None` for files outside that layout (local models, custom paths).
+pub fn snapshot_revision(path: &Path) -> Option<String> {
+    let components: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    components
+        .windows(2)
+        .find(|w| w[0] == std::ffi::OsStr::new("snapshots"))
+        .map(|w| w[1].to_string_lossy().into_owned())
+}
+
+/// Stable identity of a resolved file for cache keys: the Hub snapshot commit,
+/// or the filesystem path for a local file (local embedding inputs are also
+/// content-hashed by their pipeline keys).
+pub fn cache_identity(path: &Path) -> String {
+    match snapshot_revision(path) {
+        Some(revision) => format!("rev:{revision}"),
+        None => format!("path:{}", path.display()),
+    }
+}
+
+/// Provenance record for a file that was fetched from the Hub or read locally.
+pub fn source_for_path(role: &str, repo_id: Option<&str>, file: &str, path: &Path) -> WeightSource {
+    WeightSource {
+        role: role.to_string(),
+        file: file.to_string(),
+        repo: repo_id.map(str::to_string),
+        revision: repo_id.and_then(|_| snapshot_revision(path)),
+        local_path: repo_id.is_none().then(|| path.display().to_string()),
+    }
+}
+
+/// `fetch` plus the provenance record for the fetched file.
+pub fn fetch_source(
+    role: &str,
+    repo_id: &str,
+    repo: &ApiRepo,
+    filename: &str,
+) -> Result<(PathBuf, WeightSource)> {
+    let path = fetch(repo_id, repo, filename)?;
+    let source = source_for_path(role, Some(repo_id), filename, &path);
+    Ok((path, source))
 }
 
 /// Adds repository/file context and, for auth and transport failures, a hint.
@@ -139,5 +186,35 @@ mod tests {
             context_for(ApiError::RequestError(Box::new(transport)))
         );
         assert!(text.contains("HF_ENDPOINT"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_revision_is_read_from_hf_cache_path() {
+        let path = Path::new(
+            "/home/u/.cache/huggingface/hub/models--org--name/snapshots/0123abcd/flux.safetensors",
+        );
+        assert_eq!(snapshot_revision(path).as_deref(), Some("0123abcd"));
+        assert!(snapshot_revision(Path::new("/tmp/local.safetensors")).is_none());
+        assert_eq!(
+            cache_identity(path),
+            "rev:0123abcd",
+            "hub files are identified by snapshot revision"
+        );
+    }
+
+    #[test]
+    fn local_provenance_has_path_not_repo() {
+        let source = source_for_path("dit", None, "model.gguf", Path::new("/models/m.gguf"));
+        assert_eq!(source.repo, None);
+        assert_eq!(source.revision, None);
+        assert_eq!(source.local_path.as_deref(), Some("/models/m.gguf"));
+        let hub = source_for_path(
+            "dit",
+            Some("org/name"),
+            "model.safetensors",
+            Path::new("/cache/models--org--name/snapshots/abc/model.safetensors"),
+        );
+        assert_eq!(hub.repo.as_deref(), Some("org/name"));
+        assert_eq!(hub.revision.as_deref(), Some("abc"));
     }
 }

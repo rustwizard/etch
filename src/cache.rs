@@ -13,6 +13,14 @@ pub struct CacheKey {
 }
 
 impl CacheKey {
+    /// Lowercase hex digest of the key (for diagnostics and tests).
+    #[cfg(test)]
+    pub fn hex(&self) -> &str {
+        &self.hash
+    }
+}
+
+impl CacheKey {
     /// Hash the key parts unambiguously: the format version and the byte
     /// length of each part are mixed in before its bytes, so distinct
     /// sequences of parts ("ab","c" vs "a","bc" vs "abc") can never produce
