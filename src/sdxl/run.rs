@@ -195,6 +195,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     let guidance_scale = args.guidance_scale;
     let use_guide_scale = guidance_scale > 1.0;
 
+    crate::signals::check("prepare")?;
     let api = crate::hub::client()?;
 
     // Resolve a model-relative path: local dir or HuggingFace
@@ -286,6 +287,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     let tok1 = Tokenizer::from_file(&tok1_path).map_err(E::msg)?;
     let tok2 = Tokenizer::from_file(&tok2_path).map_err(E::msg)?;
+    crate::signals::check("tokenizer files")?;
 
     // Load LoRA weights once; shared across UNet and both text encoders.
     let lora_map: Option<std::sync::Arc<HashMap<String, Tensor>>> = if let Some(p) = &args.lora {
@@ -297,8 +299,10 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
             p,
             std::path::Path::new(p),
         ));
+        crate::signals::check("LoRA load")?;
         info!("Loading LoRA: {p} (scale {})", args.lora_scale);
         let map = candle_core::safetensors::load(p, &Device::Cpu)?;
+        crate::signals::check("LoRA loaded")?;
         anyhow::ensure!(
             map.keys().any(|k| k.ends_with(".lora_down.weight")),
             "{p}: no LoRA keys found (expected keys ending in .lora_down.weight) — is this a valid LoRA file?"
@@ -310,10 +314,18 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     // Build embeddings from both encoders and cat along hidden dim
     let text_embeddings = {
-        let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
-        if cache.is_none() {
+        let cache = if args.no_cache {
             info!("Embedding cache disabled by --no-cache");
-        }
+            None
+        } else {
+            match EmbeddingCache::default_dir() {
+                Some(dir) => Some(EmbeddingCache::new(dir)),
+                None => {
+                    tracing::warn!("Embedding cache disabled: cannot determine the home directory");
+                    None
+                }
+            }
+        };
         let cache_key = if cache.is_some() {
             Some(embedding_cache_key(
                 args,
@@ -366,10 +378,12 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
                 .as_ref()
                 .map(|m| (m.as_ref(), "lora_te2_", args.lora_scale));
             let load_te1 = || -> Result<Tensor> {
+                crate::signals::check("SDXL text encoder")?;
                 crate::hub::log_model_size(&te1_path, "CLIP-1 (ViT-L/14)");
                 sdxl_clip_emb(&ctx, &tok1, te1_path, &sd_config.clip, lora1)
             };
             let load_te2 = || -> Result<Tensor> {
+                crate::signals::check("SDXL text encoder")?;
                 crate::hub::log_model_size(&te2_path, "CLIP-2 (ViT-bigG)");
                 sdxl_clip_emb(&ctx, &tok2, te2_path, clip2_config, lora2)
             };
@@ -405,6 +419,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         Tensor::cat(&[emb1, emb2], D::Minus1)?
     };
     info!("Text embeddings: {:?}", text_embeddings.shape());
+    crate::signals::check("UNet load")?;
 
     let unet = {
         // Architecture comes from the model's own diffusers config, for both
@@ -474,6 +489,8 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         }
     };
 
+    crate::signals::check("VAE load")?;
+
     // Load VAE now (rather than per-image) so batch runs reuse it too. This keeps
     // the UNet resident during decode — the same tradeoff as the DiT in FLUX.
     let vae_device = if args.vae_cpu {
@@ -490,6 +507,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     ));
     crate::hub::log_model_size(&vae_path, "VAE");
     let vae = sd_config.build_vae(vae_path, &vae_device, DType::F32)?;
+    crate::signals::check("prepare")?;
 
     match args.scheduler {
         SamplerType::EulerA => info!("Scheduler: Euler Ancestral"),

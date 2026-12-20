@@ -1,3 +1,4 @@
+use anyhow::Result;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
@@ -27,4 +28,18 @@ pub fn install() {
 /// True once the user has pressed Ctrl-C at least once.
 pub fn interrupted() -> bool {
     INTERRUPTS.load(Ordering::SeqCst) > 0
+}
+
+/// Cooperative cancellation point for preparation stages and VAE tiles.
+///
+/// The first Ctrl-C makes this return an error. `main` maps a failed
+/// preparation with `interrupted()` set to exit code 130 (no failure log, no
+/// image); the denoising loops poll it at step boundaries. A single synchronous
+/// download or model forward is still not interrupted — the second Ctrl-C
+/// exits immediately.
+pub fn check(stage: &str) -> Result<()> {
+    if interrupted() {
+        anyhow::bail!("interrupted by user ({stage})");
+    }
+    Ok(())
 }

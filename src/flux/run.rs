@@ -86,6 +86,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         height / 8,
         width / 8,
     )?;
+    crate::signals::check("prepare")?;
     let api = crate::hub::client()?;
     let mut weights: Vec<WeightSource> = Vec::new();
     let quantization = effective_quantization(args);
@@ -106,15 +107,24 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     };
     let bf_repo = api.repo(hf_hub::Repo::model(bf_repo_name.to_string()));
 
-    let cache = (!args.no_cache).then(|| EmbeddingCache::new(EmbeddingCache::default_dir()));
-    if cache.is_none() {
+    let cache = if args.no_cache {
         info!("Embedding cache disabled by --no-cache");
-    }
+        None
+    } else {
+        match EmbeddingCache::default_dir() {
+            Some(dir) => Some(EmbeddingCache::new(dir)),
+            None => {
+                tracing::warn!("Embedding cache disabled: cannot determine the home directory");
+                None
+            }
+        }
+    };
 
     // Resolve the text-encoder/tokenizer files up front: their effective
     // identity is part of the embedding cache key, and the paths are reused by
     // the encoder loaders below (no second resolution).
     let text_paths = resolve_text_paths(&api, &mut weights)?;
+    crate::signals::check("text encoder files")?;
     let cache_key = flux_embedding_cache_key(args, dtype, &text_paths.identities());
 
     // A missing entry is a silent miss; an unreadable or incomplete entry
@@ -148,6 +158,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         }
         (t5_emb, clip_emb)
     };
+    crate::signals::check("text encoding")?;
     info!("T5: {:?}", t5_emb.shape());
     info!("CLIP: {:?}", clip_emb.shape());
 
@@ -177,6 +188,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         }
         _ => flux::sampling::get_schedule(n_steps, None),
     };
+    crate::signals::check("FLUX DiT load")?;
     let model = if let Some(gguf_path) = &args.gguf {
         weights.push(crate::hub::source_for_path(
             "dit",
@@ -219,6 +231,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
         FluxModel::Full(Box::new(flux::model::Flux::new(&cfg, vb)?))
     };
+    crate::signals::check("FLUX DiT loaded")?;
     // schnell is a distilled model — guidance embedding is absent from its weights.
     // dev has guidance conditioning; a separate CLI flag keeps it from clashing
     // with --guidance-scale (SDXL) which uses a very different scale (7.5 vs 3.5).
@@ -245,6 +258,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         _ => flux::autoencoder::Config::schnell(),
     };
     let vae = flux::autoencoder::AutoEncoder::new(&vae_cfg, vb)?;
+    crate::signals::check("prepare")?;
 
     Ok(FluxPrepared {
         height,
@@ -471,6 +485,7 @@ fn load_and_encode_text(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<(Tensor, Tensor)> {
+    crate::signals::check("text encoding")?;
     if args.sequential_te {
         let t5_emb = load_and_encode_t5(args, paths, device, dtype, flux_device)?;
         let clip_emb = load_and_encode_clip(args, paths, device, dtype, flux_device)?;
@@ -500,6 +515,7 @@ fn load_and_encode_t5(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
+    crate::signals::check("T5 encode")?;
     crate::hub::log_model_size(&paths.t5_model, "T5-v1.1-XXL");
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(std::slice::from_ref(&paths.t5_model), dtype, device)?
@@ -524,6 +540,7 @@ fn load_and_encode_clip(
     dtype: DType,
     flux_device: &Device,
 ) -> Result<Tensor> {
+    crate::signals::check("CLIP encode")?;
     crate::hub::log_model_size(&paths.clip_model, "CLIP ViT-L/14");
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(std::slice::from_ref(&paths.clip_model), dtype, device)?

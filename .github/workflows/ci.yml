@@ -45,3 +45,18 @@ jobs:
 
       - name: test
         run: cargo test
+
+  metal-check:
+    name: Metal check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: check (metal)
+        run: cargo check --features metal

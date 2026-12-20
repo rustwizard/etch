@@ -52,6 +52,10 @@ pub fn file_digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn home_cache_dir(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.map(|h| h.join(".cache").join("etch").join("embeddings"))
+}
+
 pub struct EmbeddingCache {
     root: PathBuf,
 }
@@ -61,12 +65,11 @@ impl EmbeddingCache {
         Self { root }
     }
 
-    pub fn default_dir() -> PathBuf {
-        dirs::home_dir()
-            .expect("no home directory")
-            .join(".cache")
-            .join("etch")
-            .join("embeddings")
+    /// Default cache root, or `None` when no home directory can be
+    /// determined. The pipelines then run with the cache disabled and log a
+    /// warning instead of aborting.
+    pub fn default_dir() -> Option<PathBuf> {
+        home_cache_dir(dirs::home_dir())
     }
 
     fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -141,6 +144,15 @@ impl EmbeddingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_dir_is_optional_when_home_is_missing() {
+        assert_eq!(home_cache_dir(None), None);
+        assert_eq!(
+            home_cache_dir(Some(PathBuf::from("/home/u"))),
+            Some(PathBuf::from("/home/u/.cache/etch/embeddings"))
+        );
+    }
 
     #[test]
     fn part_splits_do_not_collide() {

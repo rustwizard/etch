@@ -160,7 +160,16 @@ fn main() -> Result<()> {
     // Load model weights once and reuse them across all seeds. `prepare`
     // consumes the unprepared builder and returns a prepared pipeline, so no
     // code path can call `generate` with unloaded weights or stale config.
-    let prepared = pipeline::for_model(args.model).prepare(&args, &device, dtype)?;
+    let prepared = match pipeline::for_model(args.model).prepare(&args, &device, dtype) {
+        Ok(prepared) => prepared,
+        // Preparation checks the interrupt flag between long stages; a
+        // cancelled prepare is a graceful stop, not a failed run.
+        Err(_) if signals::interrupted() => {
+            info!("Interrupted during preparation — stopping");
+            std::process::exit(130);
+        }
+        Err(e) => return Err(e),
+    };
     let description = prepared.description();
     let manifest = manifest::RunManifest::build(&args, &description, &device, seed_source);
 
