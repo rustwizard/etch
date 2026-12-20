@@ -1,23 +1,54 @@
 use crate::cli::{Args, Model};
+use crate::manifest::WeightSource;
 use anyhow::Result;
 use candle_core::{DType, Device};
 
-/// A text-to-image pipeline split into two phases so batch generation can
-/// reuse the (expensive) model weights across seeds.
+/// Everything that can differ between images of one prepared run.
 ///
-/// `prepare` loads all weights and reusable state once. `generate` produces a
-/// single image and must be called after `prepare`. `generate` may be called
-/// many times; the model weights stay resident for the lifetime of the pipeline.
+/// Resolved settings (dimensions, steps, guidance, tiling, dtype, model
+/// weights, text embeddings) live in the prepared pipeline, not in this
+/// request, so generate cannot see a configuration that disagrees with the
+/// loaded weights.
+#[derive(Debug, Clone)]
+pub struct GenerateRequest {
+    pub seed: u64,
+    pub output: String,
+}
+
+/// Effective, resolved values a prepared pipeline contributes to the run
+/// manifest. Defaults (steps, dimensions, dtype overrides for GGUF) are
+/// resolved in exactly one place: the pipeline that uses them.
+#[derive(Debug, Clone)]
+pub struct PreparedDescription {
+    pub height: usize,
+    pub width: usize,
+    pub steps: usize,
+    pub dtype: DType,
+    pub weights: Vec<WeightSource>,
+}
+
+/// An unprepared pipeline builder: `prepare` consumes it and returns a
+/// prepared pipeline, so `generate` cannot be called before preparation.
 pub trait Pipeline {
-    fn prepare(&mut self, args: &Args, device: &Device, dtype: DType) -> Result<()>;
-    fn generate(&self, args: &Args) -> Result<()>;
+    fn prepare(
+        self: Box<Self>,
+        args: &Args,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Box<dyn PreparedPipeline>>;
+}
+
+/// A pipeline whose weights and resolved configuration are already loaded.
+pub trait PreparedPipeline {
+    fn generate(&self, request: &GenerateRequest) -> Result<()>;
+    fn description(&self) -> PreparedDescription;
 }
 
 pub fn for_model(model: Model) -> Box<dyn Pipeline> {
     match model {
         Model::Schnell | Model::Dev | Model::SchnellGguf | Model::DevGguf => {
-            Box::new(crate::flux::FluxPipeline::default())
+            Box::new(crate::flux::FluxPipeline)
         }
-        Model::Araminta => Box::new(crate::sdxl::SdxlPipeline::default()),
+        Model::Araminta => Box::new(crate::sdxl::SdxlPipeline),
     }
 }

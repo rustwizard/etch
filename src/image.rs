@@ -7,22 +7,57 @@ pub fn save_image(img: &Tensor, path: &str) -> Result<()> {
     let (c, h, w) = img.dims3()?;
     anyhow::ensure!(c == 3, "expected 3-channel RGB tensor, got {c} channels");
     let pixels = img.permute((1, 2, 0))?.flatten_all()?.to_vec1::<u8>()?;
-    if path
+    let format = match path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
     {
-        // Fast PNG compression: ~3–5× quicker to encode than the default at
-        // ~10–20% larger files. Lossless — pixels are identical either way,
-        // which matters for batch runs where saving adds up.
-        use image::ImageEncoder as _;
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        let file = std::fs::File::create(path)?;
-        let encoder =
-            PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Adaptive);
-        encoder.write_image(&pixels, w as u32, h as u32, image::ExtendedColorType::Rgb8)?;
-    } else {
-        image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgb8)?;
+        Some("png") => image::ImageFormat::Png,
+        Some("jpg" | "jpeg") => image::ImageFormat::Jpeg,
+        other => anyhow::bail!("unsupported image extension {other:?}: expected png or jpeg"),
+    };
+    // Encode into a unique temporary file in the destination directory and
+    // rename it into place only after a complete encode. A failed or
+    // interrupted encode never leaves a truncated file at the final path.
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let result = (|| -> Result<()> {
+        if format == image::ImageFormat::Png {
+            // Fast PNG compression: ~3–5× quicker to encode than the default
+            // at ~10–20% larger files. Lossless — pixels are identical either
+            // way, which matters for batch runs where saving adds up.
+            use image::ImageEncoder as _;
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            let file = std::fs::File::create(&tmp)?;
+            let encoder =
+                PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Adaptive);
+            encoder.write_image(&pixels, w as u32, h as u32, image::ExtendedColorType::Rgb8)?;
+        } else {
+            // Format is passed explicitly: the temp path has no image
+            // extension to guess from.
+            image::save_buffer_with_format(
+                &tmp,
+                &pixels,
+                w as u32,
+                h as u32,
+                image::ColorType::Rgb8,
+                image::ImageFormat::Jpeg,
+            )?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Best-effort cleanup; a leftover temp file is never mistaken for the
+        // final image because the destination is only created by the rename.
+        let _ = std::fs::remove_file(&tmp);
     }
+    result?;
     tracing::info!("Saved: {}", path.display());
     Ok(())
 }
@@ -62,6 +97,27 @@ mod tests {
         let img = image::open(&path).expect("readable jpeg");
         assert_eq!(img.width(), 2);
         assert_eq!(img.height(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn leaves_no_temp_file_behind_and_replaces_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "etch-test-atomic-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("t.png");
+        std::fs::write(&path, b"previous-image-bytes").expect("write previous file");
+        save_image(&test_tensor(), path.to_str().expect("utf8 path")).expect("save png");
+        let img = image::open(&path).expect("readable png");
+        assert_eq!((img.width(), img.height()), (2, 2));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["t.png".to_string()], "{names:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

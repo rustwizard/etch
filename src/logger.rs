@@ -1,22 +1,27 @@
-use crate::cli::{Args, Model};
+use crate::manifest::RunManifest;
 use anyhow::Result;
 
-pub fn write_log_entry(out_path: &str, args: &Args, seed: u64, elapsed_secs: f32) -> Result<()> {
-    write_entry(out_path, args, seed, elapsed_secs, None)
+pub fn write_log_entry(
+    out_path: &str,
+    manifest: &RunManifest,
+    seed: u64,
+    elapsed_secs: f32,
+) -> Result<()> {
+    write_entry(out_path, manifest, seed, elapsed_secs, None)
 }
 
 pub fn write_log_failure(
     out_path: &str,
-    args: &Args,
+    manifest: &RunManifest,
     seed: u64,
     err: &anyhow::Error,
 ) -> Result<()> {
-    write_entry(out_path, args, seed, 0.0, Some(err))
+    write_entry(out_path, manifest, seed, 0.0, Some(err))
 }
 
 fn write_entry(
     out_path: &str,
-    args: &Args,
+    manifest: &RunManifest,
     seed: u64,
     elapsed_secs: f32,
     err: Option<&anyhow::Error>,
@@ -25,13 +30,18 @@ fn write_entry(
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .join("log.jsonl");
+    // Additive schema v2: the historical top-level fields stay readable, with
+    // canonical names and effective (not requested/null) step counts; the
+    // full resolved configuration and weight provenance live in `manifest`.
     let mut entry = serde_json::json!({
+        "schema_version": manifest.schema_version,
         "file": out_path,
         "seed": seed,
-        "prompt": args.prompt,
-        "model": format!("{:?}", args.model).to_lowercase(),
-        "steps": args.n_steps,
+        "prompt": manifest.prompt,
+        "model": manifest.model,
+        "steps": manifest.steps,
         "status": if err.is_some() { "failed" } else { "ok" },
+        "manifest": manifest,
     });
     if err.is_none() {
         entry["elapsed_secs"] = serde_json::json!(elapsed_secs);
@@ -39,12 +49,14 @@ fn write_entry(
     if let Some(e) = err {
         entry["error"] = serde_json::json!(format!("{e:#}"));
     }
-    if args.model == Model::Araminta {
-        entry["scheduler"] = serde_json::json!(format!("{:?}", args.scheduler).to_lowercase());
-        entry["guidance_scale"] = serde_json::json!(args.guidance_scale);
-        if !args.uncond_prompt.is_empty() {
-            entry["uncond_prompt"] = serde_json::json!(args.uncond_prompt);
-        }
+    if let Some(scheduler) = &manifest.scheduler {
+        entry["scheduler"] = serde_json::json!(scheduler);
+    }
+    if let Some(guidance) = manifest.guidance_scale {
+        entry["guidance_scale"] = serde_json::json!(guidance);
+    }
+    if let Some(uncond) = &manifest.uncond_prompt {
+        entry["uncond_prompt"] = serde_json::json!(uncond);
     }
     // Build the full line first, then issue a single write_all. The file is
     // opened with append(true): O_APPEND on POSIX (atomic seek-to-end + write)

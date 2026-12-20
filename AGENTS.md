@@ -89,7 +89,7 @@ cargo clippy --features metal   # or --features cuda
 Unit tests currently cover CLI validation/warnings, Karras schedulers, PNG/JPEG
 saving, LoRA merge planning/math/lazy backend (including safetensors parser
 validation), and embedding cache keys/reads/writes. Run them with `cargo test`;
-78 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
+90 unit tests pass. The `cli_surface_is_pinned` test pins every accepted long flag with its
 defaults and enum values, so renaming a flag or changing a default fails the suite — update
 that pin and `openspec/specs/cli/spec.md` together.
 
@@ -137,6 +137,7 @@ Source tree (`src/**/*.rs`):
 | `hub.rs` | HuggingFace Hub fetch helpers + model-size logging |
 | `image.rs` | Save a 3-channel tensor to PNG or JPEG |
 | `logger.rs` | Append run results to `log.jsonl` |
+| `manifest.rs` | Resolved run manifest: effective config, canonical names, weight provenance |
 | `lora.rs` | LoRA merge planning (diffusers/ldm kohya formats), shared merge math, lazy UNet VarBuilder backend |
 | `noise.rs` | Host-side seeded noise: `randn(seed, dims, device)` and per-step seed derivation |
 | `progress.rs` | Shared `indicatif` denoising progress bar |
@@ -159,44 +160,49 @@ Source tree (`src/**/*.rs`):
 3. Calls `device::pick_device(args.cpu)`.
 4. Resolves seed list: explicit `--seed`, parsed `--seed-range START-END`, or a single random `u64`.
 5. Chooses dtype: `BF16` on GPU by default, `F32` on CPU by default, or `--dtype` override.
-6. Calls `pipeline.prepare(...)` **once** — loads all weights (text encoders, DiT/UNet, VAE) and reusable state. A `prepare` failure is fatal.
-7. For each seed:
+6. Calls `pipeline::for_model(args.model).prepare(&args, &device, dtype)` **once**. `prepare` consumes the unprepared pipeline and returns a prepared pipeline, loading all weights (text encoders, DiT/UNet, VAE) and resolved state. A `prepare` failure is fatal. The returned prepared pipeline yields the effective `PreparedDescription` (steps, dimensions, dtype, weight provenance) used to build `manifest::RunManifest` once for the run.
+7. For each seed (one `process_seed` outcome: `Generated` / `Failed` / `Interrupted`):
    - If the interrupt flag is set (Ctrl-C), exits with code 130.
-   - Builds the seed's noise on the host (`src/noise.rs`) and copies it to the compute device.
-   - Builds per-seed output path via `cli::output_for_seed`.
-   - Creates parent directories.
-   - Calls `pipeline.generate(...)` — reuses the prepared weights; the denoising loops poll the interrupt flag at step boundaries.
-   - On success, logs elapsed time and writes a JSONL entry.
-   - On failure: if interrupted, exits with code 130 (no failure log entry); otherwise logs the error, writes a failure JSONL entry, and **continues** to the next seed.
+   - Builds per-seed output path via `cli::output_for_seed` and a narrow `GenerateRequest { seed, output }`.
+   - `process_seed` creates parent directories, builds the seed's noise on the host (`src/noise.rs`), and calls `prepared.generate(&request)` — this reuses the prepared weights; the denoising loops poll the interrupt flag at step boundaries. The image is encoded to a temp file in the target directory and renamed on success (`src/image.rs`).
+   - On success, logs elapsed time and writes a schema-v2 JSONL entry (extra fields: `manifest`, `schema_version`). A log I/O error only logs a warning; the saved image and the batch are unaffected.
+   - On failure: interrupted → exit 130 with no failure entry; any other failure (including directory setup) → logs the error, attempts a best-effort failure record, and **continues** to the next seed.
 
 ### Pipeline dispatch (`src/pipeline.rs`)
 
 ```rust
+pub struct GenerateRequest { pub seed: u64, pub output: String }
+
 pub trait Pipeline {
-    /// Load all weights and reusable state once (fatal on failure).
-    fn prepare(&mut self, args: &Args, device: &Device, dtype: DType) -> Result<()>;
-    /// Produce a single image reusing the prepared state. May be called many times.
-    fn generate(&self, args: &Args) -> Result<()>;
+    /// Consume this unprepared pipeline, load all weights once, and return a
+    /// prepared pipeline. There is no way to call `generate` beforehand.
+    fn prepare(self: Box<Self>, args: &Args, device: &Device, dtype: DType) -> Result<Box<dyn PreparedPipeline>>;
+}
+
+pub trait PreparedPipeline {
+    /// Produce one image; may be called many times with different requests.
+    fn generate(&self, request: &GenerateRequest) -> Result<()>;
+    fn description(&self) -> PreparedDescription;
 }
 
 pub fn for_model(model: Model) -> Box<dyn Pipeline> {
     match model {
         Model::Schnell | Model::Dev | Model::SchnellGguf | Model::DevGguf => {
-            Box::new(crate::flux::FluxPipeline::default())
+            Box::new(crate::flux::FluxPipeline)
         }
-        Model::Araminta => Box::new(crate::sdxl::SdxlPipeline::default()),
+        Model::Araminta => Box::new(crate::sdxl::SdxlPipeline),
     }
 }
 ```
 
-The two-phase split lets batch runs (`--seed-range`) load weights once instead of per seed. Device and dtype are stored in the prepared state, not passed to `generate`.
+The two-phase split lets batch runs (`--seed-range`) load weights once instead of per seed. `GenerateRequest` is only `{seed, output}`; dimensions, tiling, steps, guidance, scheduler, dtype and models live in the prepared state, so per-seed code cannot see a config that disagrees with the loaded weights. There is no `Option<Prepared>` or `pipeline not prepared` runtime check.
 
 ### FLUX pipeline (`src/flux/run.rs`)
 
 - Validates `height % 16 == 0` and `width % 16 == 0`.
 - Defaults: height 768, width 1360.
 - Default steps: 4 for `schnell`, 50 for `dev`.
-- Loads T5-XXL (`mcmonkey/google_t5-v1_1-xxl_encoderonly`) and CLIP ViT-L/14 (`openai/clip-vit-large-patch14`) in **parallel threads** via `std::thread::scope`.
+- Loads T5-XXL (`mcmonkey/google_t5-v1_1-xxl_encoderonly`) and CLIP ViT-L/14 (`openai/clip-vit-large-patch14`) in **parallel threads** via `std::thread::scope`. CLIP input ids are truncated to exactly 77 positions keeping the terminal EOS and padded with EOS (`pad_with: None`, never token 0); the FLUX cache key carries `clip_encoding=v2` so old entries are not reused.
 - Full FLUX DiT loads BF16 safetensors; GGUF loads quantized weights from HF `city96` repos or a local `--gguf` path.
 - For GGUF, the DiT device is forced to CPU and dtype to F32.
 - Guidance tensor is `None` for `schnell` (distilled) and `Some(Tensor::full(flux_guidance))` for `dev`.
@@ -304,7 +310,7 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 ## Key gotchas
 
 - **Sampler steps are addressed by step index, not by timestep value** — Karras timesteps can repeat (for `n_steps=2` the schedule gives `sigmas=[σ,σ,0]`, `timesteps=[t,t]`), so looking up a schedule entry by timestep value picks the first match and mis-indexes later steps (DPM++ 2M panicked on `sigmas[i-1]`, Karras-Euler skipped the terminal sigma). `StepScheduler::scale_model_input`/`step` take the enumeration step index from the SDXL loop; the timestep value goes only to the UNet as conditioning. Out-of-range indices return an error.
-- **Seeding is host-side, not device-side** — `main.rs` no longer calls `Device::set_seed`. `src/noise.rs` derives every random tensor (initial latent and ancestral sampler noise) from the seed with a host `StdRng` and copies it to the compute device, which is what makes `--seed` work on the CPU and on GGUF runs. Do not add a `Tensor::randn(..., device)` call in a pipeline: it would silently ignore `--seed`. Samplers take the seed at construction (`EulerAScheduler::new(n_steps, seed)`) and derive per-step seeds with `noise::derive_seed`. Determinism is per backend and dtype: noise values are identical across backends, final images are not (BF16 vs F32).
+- **Seeding is host-side, not device-side** — `main.rs` no longer calls `Device::set_seed`. `src/noise.rs` derives every random tensor (initial latent and ancestral sampler noise) from the seed with a host `StdRng` and copies it to the compute device, which is what makes `--seed` work on the CPU and on GGUF runs. Do not add a `Tensor::randn(..., device)` call in a pipeline: it would silently ignore `--seed`. The ancestral samplers (`EulerAScheduler`, `KarrasEulerAScheduler`) take the seed at construction and derive per-step seeds with `noise::derive_seed`; `Dpm2mKarrasScheduler` has no seed. Determinism is per backend and dtype: noise values are identical across backends, final images are not (BF16 vs F32).
 - **`metal + cuda` is a compile error** — a `compile_error!` guard in `src/device.rs` rejects builds with both GPU features enabled; pick exactly one backend.
 - **GGUF models force dtype=F32 and DiT on CPU** — quantized weights dequantize to F32; mixing BF16 tensors with F32 weights fails in matmul. The DiT also runs on CPU to avoid device mismatches and Metal OOM.
 - **`--guidance-scale` is SDXL-only and validated up front** — it must be a finite number in (0.0, 100.0] (typical range ~5–10); values at or below 1.0 disable CFG. `--lora-scale`, `--clip-skip` and the FLUX `--flux-guidance` bound are checked in the same place, before any weights are downloaded. FLUX dev uses `--flux-guidance` (default 3.5); `schnell` ignores guidance because it is distilled. These are separate flags with different semantics.
@@ -312,11 +318,12 @@ Requires the `openspec` CLI (2.3.0+) on `PATH`; the npm package needs Node 22.20
 - **UNet architecture comes from `unet/config.json`** — both UNet load paths (with and without LoRA) parse the diffusers config into `UNet2DConditionModelConfig` via `src/sdxl/config.rs`. Only the VarBuilder differs: `StreamingBackend` (streaming, no LoRA) vs `LazyLoraBackend` (streaming + per-layer lazy merge) with `--lora`. CLIP/VAE configs still come from candle's hardcoded `StableDiffusionConfig::sdxl`.
 - **UNet LoRA merge is lazy and streamed** — with `--lora`, the UNet is built via `VarBuilder::from_backend` over `LazyLoraBackend` (`src/lora.rs`): base weights are read one tensor at a time with positional reads (`pread`) straight from the safetensors file onto the target device — deliberately **not** mmaped, because a long-lived full-file mmap keeps every touched page resident in RSS and would defeat the peak-RSS goal. Merged layers are computed on first access as `W + scale * U @ D` in F32 on the CPU and moved to the device. There is no full CPU copy of the UNet, so peak RAM with `--lora` drops by roughly the UNet's size. Text encoders still merge eagerly (`apply_te_lora`) — they are small. Conv-LoRA (4-D weight updates) are not supported: they fail with a shape error naming the tensor.
 - **`log.jsonl` appends are atomic** — each entry is formatted into a single string and written with one `write_all` on an append-mode file (`O_APPEND` / `FILE_APPEND_DATA`), so parallel runs cannot interleave lines. Do not switch back to `writeln!` on the raw `File` — its formatting adaptor can split a line across multiple syscalls.
-- **Batch mode continues on failure** — if one seed fails, the loop proceeds to the next seed.
+- **Run manifest in the log** — every `log.jsonl` entry has `schema_version: 2` and a `manifest` object built once in `main` from the effective `PreparedDescription`: steps/height/width/dtype actually used, canonical kebab-case model/scheduler/quantization names, `etch_version`, `noise_algorithm`, tiling flags, seed source and weight provenance (Hub repo + snapshot revision, or local path). Top-level `model`, `steps`, `scheduler`, etc. remain, with canonical names and effective step counts. `RunManifest::build` is the single place that maps `Args` to log fields; add new effective settings there rather than to individual pipeline logs.
+- **Batch mode continues on failure** — if one seed fails, the loop proceeds to the next seed. `process_seed` returns `Generated`/`Failed`/`Interrupted`; directory setup failures are seed failures, success/failure log I/O errors only warn, and image encoding is atomic (temp file + rename).
 - **Batch mode keeps weights resident** — `prepare` loads DiT/UNet **and** VAE once; the denoiser stays in memory during VAE decode (tradeoff for fast batch runs). Mitigations on tight memory: `--vae-cpu`, `--vae-tile-size`, GGUF models.
 - **Ctrl-C** — first press stops gracefully at the next denoising step / seed boundary (exit code 130, progress bar cleared, no failure log entry); second press exits immediately. Long phases without checkpoints (model load, VAE decode) only respond to the second press.
 - **VAE CPU offload** — `--vae-cpu` avoids Metal pool growth / CUDA OOM from VAE intermediate activations; decode is slower (~10–30s for 1024×1024).
-- **Embedding cache** — repeated runs with the same prompt skip T5/CLIP loading by caching embeddings to `~/.cache/etch/embeddings/`. Cache keys are length-prefixed and versioned (`KEY_FORMAT_VERSION` in `src/cache.rs`) so part sequences can never collide. The key includes prompt, model type, compute dtype, and for SDXL also SHA-256 digests of the LoRA file contents (plus scale) and, for `--local-model`, of the four embedding-relevant files (`tokenizer/tokenizer.json`, `tokenizer_2/tokenizer.json`, both `text_encoder*/model.safetensors` — hashing a few GB once per run), clip_skip, and the CFG batch layout (`cfg1`/`cfg2` — embeddings are batch-2 when `--guidance-scale > 1`). Anything that changes embedding shape or dtype **must** be added to the key or cached tensors will collide across configurations. `--no-cache` disables the cache for a run: embeddings are recomputed, nothing is written, and the `--lora`/`--local-model` file digests are skipped because they only exist to key the cache. Cache is saved in safetensors format; writes go to a unique temp file in the same directory followed by an atomic rename, so a crash cannot leave a truncated entry. Reads distinguish a silent miss (`Ok(None)`) from an unreadable/incomplete entry (`Err` with the reason) — the pipelines warn and recompute on `Err`, which also overwrites the bad entry.
+- **Embedding cache** — repeated runs with the same prompt skip T5/CLIP loading by caching embeddings to `~/.cache/etch/embeddings/`. Cache keys are length-prefixed and versioned (`KEY_FORMAT_VERSION` in `src/cache.rs`) so part sequences can never collide. The key includes prompt, model type, compute dtype, per-encoder encoding versions for FLUX (`t5_encoding=v1`, `clip_encoding=v2`), the resolved Hub snapshot revisions of the tokenizers, configs and text encoders (both pipelines; local models use their content digests), and for SDXL also SHA-256 digests of the LoRA file contents (plus scale) and, for `--local-model`, of the four embedding-relevant files (`tokenizer/tokenizer.json`, `tokenizer_2/tokenizer.json`, both `text_encoder*/model.safetensors` — hashing a few GB once per run), clip_skip, and the CFG batch layout (`cfg1`/`cfg2` — embeddings are batch-2 when `--guidance-scale > 1`). Anything that changes embedding shape or dtype **must** be added to the key or cached tensors will collide across configurations. `--no-cache` disables the cache for a run: embeddings are recomputed, nothing is written, and the `--lora`/`--local-model` file digests are skipped because they only exist to key the cache. Cache is saved in safetensors format; writes go to a unique temp file in the same directory followed by an atomic rename, so a crash cannot leave a truncated entry. Reads distinguish a silent miss (`Ok(None)`) from an unreadable/incomplete entry (`Err` with the reason) — the pipelines warn and recompute on `Err`, which also overwrites the bad entry.
 - **`--sequential-te`** — loads text encoders sequentially instead of in parallel (applies to both pipelines). In FLUX, peak VRAM during text encoding drops from ~11 GB to ~1.5 GB; in SDXL, only one of CLIP-1/CLIP-2 is resident at a time. Slightly slower startup (~2–4s).
 - **Tiled VAE decode** — splits latent into overlapping tiles before VAE decode. Prevents OOM on high-res images (1536×1536+). Adds 10–50% decode overhead depending on resolution. Use `--vae-tile-size 64` (SDXL) or `128` (FLUX). Tiles are blended with feathered weights so borders are not darkened, but each tile is decoded without its neighbours' context: residual boundary differences are possible and shrink with a larger `--vae-tile-overlap`.
 
