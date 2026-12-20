@@ -27,3 +27,12 @@ Every push and pull request to `master` MUST validate the whole spec set with `o
 #### Scenario: The validated CLI version is pinned
 - **WHEN** the OpenSpec CLI is upgraded
 - **THEN** the version in the workflow must be changed deliberately, so an upstream behavior change cannot alter the gate silently
+
+### Requirement: Metal feature compiles in CI
+CI SHALL compile the crate with the `metal` feature on a macOS runner for every push and
+pull request to `master`, alongside the CPU-only Linux checks. CUDA remains outside CI.
+
+#### Scenario: Metal check runs on a pull request
+- **WHEN** a pull request to `master` changes Rust code
+- **THEN** a macOS job runs `cargo check --features metal` and fails the PR if the Metal
+  feature does not compile

@@ -13,11 +13,6 @@
 
 ## 2. Надёжность и управление ресурсами
 
-- [ ] **Добавить проверки Ctrl-C между длительными подэтапами**
-  Проверять interrupt между загрузкой крупных компонентов и между VAE-тайлами.
-  Синхронные скачивание, model forward и decode одного тайла могут оставаться
-  непрерываемыми до второго Ctrl-C; это ограничение документировать.
-
 ## 3. Архитектура и рефакторинг
 
 - [ ] **Не создавать большой общий abstraction layer для FLUX и SDXL**
@@ -75,10 +70,6 @@
   запускать вручную или в scheduled CI с HF cache, а не на каждый PR. Быстрые
   CLI integration-тесты должны проверять validation и dispatch без скачивания весов.
 
-- [ ] **Проверять Metal-сборку в CI**
-  Добавить macOS job хотя бы с `cargo check --features metal`; по возможности
-  запускать clippy с `-D warnings`. Основной Linux job оставить быстрым CPU-only.
-
 ## 7. Документация и мелкие улучшения
 
 - [ ] **Дополнить doc-комментарии для API LoRA в `src/lora.rs`**
@@ -104,6 +95,18 @@
 
 ## Уже реализовано
 
+- [x] **P2: cooperative cancellation, Metal CI и гигиена** — PR #52.
+  `signals::stage` проверяет interrupt до/после каждого синхронного fetch/load/
+  tokenize/encode, `signals::run_steps` — перед каждым denoising-шагом и после
+  последнего; VAE-тайлы проверяются перед каждым и после финального, оба pipeline
+  дополнительно проверяют после VAE decode и прямо перед `save_image`. Отмена в
+  `prepare` даёт exit 130 без failure-записи и изображения, отмена в generate идёт
+  через `SeedOutcome::Interrupted` (progress bar очищается). Одиночный синхронный
+  download/forward всё ещё не прерывается первым Ctrl-C; второй — immediate.
+  В CI добавлен macOS job `metal-check` (`cargo check --features metal`). GGUF-загрузчик
+  пишет через `tracing::info!` вместо print!/println!; `EmbeddingCache::default_dir()`
+  возвращает `Option<PathBuf>` — без home warning и работа без кэша. Тесты: 103 unit +
+  1 integration.
 - [x] **P1-харденинг границ архитектуры** — PR #51.
   Pipeline стал typestate: `prepare` потребляет неподготовленный билдер и возвращает
   `Box<dyn PreparedPipeline>`, а `generate` принимает только `GenerateRequest { seed, output }`;
