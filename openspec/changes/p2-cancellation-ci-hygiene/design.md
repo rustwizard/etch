@@ -46,5 +46,5 @@ signed architecture consensus.
 ## Verification
 
 `cargo fmt --check`, `cargo clippy -- -D warnings`, clippy/tests with
-`--features metal`, `cargo test` (100 unit + 1 integration), `openspec validate --all
+`--features metal`, `cargo test` (103 unit + 1 integration), `openspec validate --all
 --strict`. Model/GPU smoke was not run.
