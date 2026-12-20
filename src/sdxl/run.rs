@@ -1,11 +1,13 @@
 use crate::cache::{CacheKey, EmbeddingCache};
 use crate::cli::{Args, SamplerType};
-use crate::schedulers::{Dpm2mKarrasScheduler, EulerAScheduler, KarrasEulerAScheduler};
+use crate::schedulers::{
+    Dpm2mKarrasScheduler, EulerAScheduler, KarrasEulerAScheduler, StepScheduler,
+};
 use crate::{image, lora};
 use anyhow::{Error as E, Result};
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::stable_diffusion::{self, schedulers::Scheduler, unet_2d};
+use candle_transformers::models::stable_diffusion::{self, unet_2d};
 use std::collections::HashMap;
 use tokenizers::Tokenizer;
 use tracing::info;
@@ -392,7 +394,7 @@ fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
     let seed = args
         .seed
         .ok_or_else(|| anyhow::anyhow!("seed set before generate"))?;
-    let mut scheduler: Box<dyn Scheduler> = match p.scheduler_type {
+    let mut scheduler: Box<dyn StepScheduler> = match p.scheduler_type {
         SamplerType::EulerA => Box::new(EulerAScheduler::new(p.n_steps, seed)?),
         SamplerType::EulerAKarras => Box::new(KarrasEulerAScheduler::new(p.n_steps, seed)?),
         SamplerType::Dpm2mKarras => Box::new(Dpm2mKarrasScheduler::new(p.n_steps)?),
@@ -416,7 +418,7 @@ fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
         } else {
             latents.clone()
         };
-        let latent_input = scheduler.scale_model_input(latent_input, timestep)?;
+        let latent_input = scheduler.scale_model_input(latent_input, step)?;
         let noise_pred = p
             .unet
             .forward(&latent_input, timestep as f64, &p.text_embeddings)?;
@@ -427,7 +429,7 @@ fn generate_sdxl(p: &SdxlPrepared, args: &Args) -> Result<()> {
         } else {
             noise_pred
         };
-        latents = scheduler.step(&noise_pred, timestep, &latents)?;
+        latents = scheduler.step(&noise_pred, step, &latents)?;
         let dur = step_start.elapsed();
         let eta = dur.as_secs_f32() * (p.n_steps.saturating_sub(step + 1)) as f32;
         pb.set_message(format!("{:.1}s/step  ETA {:.0}s", dur.as_secs_f32(), eta));
