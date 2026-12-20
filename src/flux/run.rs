@@ -36,6 +36,7 @@ struct FluxPrepared {
     // batch size 1, txt/vec are the embeddings themselves (no repeat copies).
     img_ids: Tensor,
     txt_ids: Tensor,
+    quantization: Option<String>,
     weights: Vec<WeightSource>,
 }
 
@@ -65,6 +66,9 @@ impl PreparedPipeline for FluxPrepared {
             width: self.width,
             steps: self.n_steps,
             dtype: self.dtype,
+            quantization: self.quantization.clone(),
+            lora_scale: None,
+            clip_skip: None,
             weights: self.weights.clone(),
         }
     }
@@ -84,6 +88,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
     )?;
     let api = crate::hub::client()?;
     let mut weights: Vec<WeightSource> = Vec::new();
+    let quantization = effective_quantization(args);
 
     // GGUF weights live in CPU RAM; run the entire DiT on CPU to avoid device
     // mismatches (layer norms, biases all come from the CPU VarBuilder) and to
@@ -258,6 +263,7 @@ fn prepare_flux(args: &Args, device: &Device, dtype: DType) -> Result<FluxPrepar
         clip_emb,
         img_ids,
         txt_ids,
+        quantization,
         weights,
     })
 }
@@ -401,20 +407,46 @@ fn resolve_text_paths(
 /// encoding versions and the resolved identity of every tokenizer, config and
 /// encoder artifact. The CLIP version was bumped when CLIP encoding started
 /// truncating/padding to exactly 77 tokens, so old entries become unreachable.
-fn flux_embedding_cache_key(args: &Args, dtype: DType, identities: &[String]) -> CacheKey {
+const T5_ENCODING_VERSION: &str = "t5_encoding=v1";
+const CLIP_ENCODING_VERSION: &str = "clip_encoding=v2";
+
+/// Key parts in a fixed order. `clip_version` is a parameter so tests can show
+/// that only the version — at fixed identities — changes the key.
+fn flux_cache_key_parts(
+    args: &Args,
+    dtype: DType,
+    identities: &[String],
+    clip_version: &str,
+) -> Vec<String> {
     let dtype_key = format!("{dtype:?}");
     let model_key = format!("{:?}", args.model);
-    let mut parts: Vec<&str> = vec![
-        "flux",
-        &model_key,
-        &args.prompt,
-        &dtype_key,
-        "t5_encoding=v1",
-        "clip_encoding=v2",
+    let mut parts = vec![
+        "flux".to_string(),
+        model_key,
+        args.prompt.clone(),
+        dtype_key,
+        T5_ENCODING_VERSION.to_string(),
+        clip_version.to_string(),
     ];
-    let identity_refs: Vec<&str> = identities.iter().map(String::as_str).collect();
-    parts.extend(identity_refs);
-    CacheKey::from_parts(&parts)
+    parts.extend(identities.iter().cloned());
+    parts
+}
+
+fn flux_embedding_cache_key(args: &Args, dtype: DType, identities: &[String]) -> CacheKey {
+    let parts = flux_cache_key_parts(args, dtype, identities, CLIP_ENCODING_VERSION);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    CacheKey::from_parts(&refs)
+}
+
+/// Effective quantization for the manifest: only Hub GGUF weights are chosen
+/// from `--quantization`. A local `--gguf` path ignores the flag entirely
+/// (the file carries its own quantization), so nothing is claimed then.
+fn effective_quantization(args: &Args) -> Option<String> {
+    if args.gguf.is_none() && matches!(args.model, Model::SchnellGguf | Model::DevGguf) {
+        Some(crate::manifest::value_name(&args.quantization))
+    } else {
+        None
+    }
 }
 
 /// CLIP text length for FLUX: `max_position_embeddings = 77` in the config.
@@ -581,16 +613,78 @@ mod tests {
     #[test]
     fn flux_cache_key_is_bound_to_encoding_version_and_remote_identity() {
         let args = cache_args();
-        let ids_a = vec!["rev:aaa".to_string(); 5];
-        let ids_b = vec!["rev:bbb".to_string(); 5];
-        let a = flux_embedding_cache_key(&args, DType::F32, &ids_a);
-        let b = flux_embedding_cache_key(&args, DType::F32, &ids_b);
-        assert_ne!(a.hex(), b.hex(), "revision change must change the key");
-        let legacy = CacheKey::from_parts(&["flux", "Schnell", "a cat", "F32"]);
+        let ids = vec!["rev:aaa".to_string(); 5];
+        let key = |version: &str| {
+            let parts = flux_cache_key_parts(&args, DType::F32, &ids, version);
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            CacheKey::from_parts(&refs)
+        };
+        // At fixed identities only the CLIP encoding version differs.
         assert_ne!(
-            a.hex(),
-            legacy.hex(),
-            "entries from before the CLIP encoding version must not be reused"
+            key("clip_encoding=v1").hex(),
+            key(CLIP_ENCODING_VERSION).hex(),
+            "the CLIP encoding version alone must change the key"
         );
+        let legacy = CacheKey::from_parts(&["flux", "Schnell", "a cat", "F32"]);
+        assert_ne!(key(CLIP_ENCODING_VERSION).hex(), legacy.hex());
+
+        let ids_b = vec!["rev:bbb".to_string(); 5];
+        let b = flux_embedding_cache_key(&args, DType::F32, &ids_b);
+        assert_ne!(key(CLIP_ENCODING_VERSION).hex(), b.hex());
+    }
+
+    fn text_paths_with(revisions: [&str; 5]) -> FluxTextPaths {
+        let snap = |rev: &str, file: &str| {
+            PathBuf::from(format!("/cache/models--org--name/snapshots/{rev}/{file}"))
+        };
+        FluxTextPaths {
+            t5_model: snap(revisions[0], "model.safetensors"),
+            t5_config: snap(revisions[1], "config.json"),
+            t5_tokenizer: snap(revisions[2], "tokenizer.json"),
+            clip_model: snap(revisions[3], "model.safetensors"),
+            clip_tokenizer: snap(revisions[4], "tokenizer.json"),
+        }
+    }
+
+    #[test]
+    fn flux_cache_key_changes_when_any_remote_artifact_revision_changes() {
+        let args = cache_args();
+        let base = ["aaa"; 5];
+        let base_identities = text_paths_with(base).identities();
+        let base_key = flux_embedding_cache_key(&args, DType::F32, &base_identities);
+        for i in 0..5 {
+            let mut revs = base;
+            revs[i] = "bbb";
+            let identities = text_paths_with(revs).identities();
+            assert_ne!(identities, base_identities, "artifact {i} identity changed");
+            let key = flux_embedding_cache_key(&args, DType::F32, &identities);
+            assert_ne!(
+                base_key.hex(),
+                key.hex(),
+                "artifact {i} revision change must change the key"
+            );
+        }
+    }
+
+    #[test]
+    fn local_gguf_does_not_claim_the_ignored_quantization_flag() {
+        let q = |argv: &[&str]| effective_quantization(&Args::parse_from(argv));
+        assert_eq!(q(&["etch", "--model", "dev-gguf"]).as_deref(), Some("q8"));
+        assert_eq!(
+            q(&["etch", "--model", "dev-gguf", "--quantization", "q4"]).as_deref(),
+            Some("q4")
+        );
+        assert_eq!(
+            q(&[
+                "etch",
+                "--model",
+                "dev-gguf",
+                "--gguf",
+                "local-flux1-dev-Q4_K_S.gguf"
+            ]),
+            None,
+            "local GGUF ignores --quantization, so the manifest must not claim q8"
+        );
+        assert_eq!(q(&["etch", "--model", "schnell"]), None);
     }
 }

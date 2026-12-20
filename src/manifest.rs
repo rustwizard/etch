@@ -35,7 +35,7 @@ pub struct WeightSource {
     pub local_path: Option<String>,
 }
 
-fn value_name<T: ValueEnum>(value: &T) -> String {
+pub(crate) fn value_name<T: ValueEnum>(value: &T) -> String {
     value
         .to_possible_value()
         .map(|v| v.get_name().to_string())
@@ -53,7 +53,9 @@ pub struct RunManifest {
     pub height: usize,
     pub width: usize,
     pub dtype: String,
-    pub device: String,
+    /// Device selected by `device::pick_device` (before per-stage overrides
+    /// such as GGUF's CPU DiT — this names the selection, not a stage).
+    pub selected_device: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,10 @@ pub struct RunManifest {
     pub flux_guidance: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_skip: Option<usize>,
     pub vae_tile_size: usize,
     pub vae_tile_overlap: usize,
     pub vae_cpu: bool,
@@ -84,7 +90,6 @@ impl RunManifest {
     ) -> Self {
         let is_sdxl = args.model == Model::Araminta;
         let is_dev = matches!(args.model, Model::Dev | Model::DevGguf);
-        let is_gguf_model = matches!(args.model, Model::SchnellGguf | Model::DevGguf);
         RunManifest {
             schema_version: LOG_SCHEMA_VERSION,
             etch_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -94,11 +99,16 @@ impl RunManifest {
             height: description.height,
             width: description.width,
             dtype: format!("{:?}", description.dtype).to_lowercase(),
-            device: format!("{device:?}"),
+            selected_device: format!("{device:?}"),
             scheduler: is_sdxl.then(|| value_name(&args.scheduler)),
             guidance_scale: is_sdxl.then_some(args.guidance_scale),
             flux_guidance: is_dev.then_some(args.flux_guidance),
-            quantization: is_gguf_model.then(|| value_name(&args.quantization)),
+            // Everything below comes from the prepared pipeline: only it knows
+            // which values were actually used (Hub GGUF quantization, LoRA
+            // weight provenance, effective LoRA scale / clip skip).
+            quantization: description.quantization.clone(),
+            lora_scale: description.lora_scale,
+            clip_skip: description.clip_skip,
             vae_tile_size: args.vae_tile_size,
             vae_tile_overlap: args.vae_tile_overlap,
             vae_cpu: args.vae_cpu,
@@ -125,6 +135,9 @@ mod tests {
             width: 1024,
             steps: 20,
             dtype: DType::F32,
+            quantization: Some("q8".into()),
+            lora_scale: Some(0.75),
+            clip_skip: Some(2),
             weights: vec![WeightSource {
                 role: "vae".into(),
                 file: "ae.safetensors".into(),
@@ -147,6 +160,10 @@ mod tests {
         assert_eq!(m.width, 1024);
         assert_eq!(m.dtype, "f32");
         assert_eq!(m.noise_algorithm, NOISE_ALGORITHM);
+        assert_eq!(m.quantization.as_deref(), Some("q8"));
+        assert_eq!(m.lora_scale, Some(0.75));
+        assert_eq!(m.clip_skip, Some(2));
+        assert_eq!(m.selected_device, "Cpu");
         assert_eq!(m.weights[0].revision.as_deref(), Some("abc123"));
         let v = serde_json::to_value(&m).expect("serialize manifest");
         assert_eq!(v["weights"][0]["repo"], "org/model");
@@ -183,6 +200,9 @@ mod tests {
             width: 1360,
             steps: 4,
             dtype: DType::F32,
+            quantization: None,
+            lora_scale: None,
+            clip_skip: None,
             weights: Vec::new(),
         };
         let manifest = RunManifest::build(&args, &desc, &Device::Cpu, "auto");

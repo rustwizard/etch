@@ -30,7 +30,7 @@ Each successful seed SHALL append one JSON object to `log.jsonl` next to the out
 image: output path, seed, prompt, canonical model name, effective steps, status `ok`,
 and elapsed seconds. A failed seed SHALL append a record with status `failed` and the
 error instead of elapsed time. SDXL records SHALL also carry the canonical scheduler,
-guidance scale, and a non-empty negative prompt. Every record SHALL include
+guidance scale, and `uncond_prompt` when it is not empty. Every record SHALL include
 `schema_version: 2` and the resolved `manifest`.
 
 #### Scenario: Successful record
@@ -75,16 +75,19 @@ destination (if any) intact and remove the temporary file.
 
 ### Requirement: Resolved run manifest
 A log entry SHALL carry a `manifest` object resolved once per run: `etch_version`,
-`noise_algorithm`, canonical model name, effective steps/height/width/dtype, scheduler
-and guidance when applicable, quantization for GGUF models, VAE tiling and offload
-settings, seed source, prompt and weight provenance. Provenance SHALL name Hub
+`noise_algorithm`, canonical model name, effective steps/height/width/dtype, scheduler,
+guidance, quantization, LoRA scale and clip skip when applicable, VAE tiling and
+offload settings, seed source, prompt and weight provenance. Provenance SHALL name Hub
 repositories with the resolved snapshot revision, or a local path for local inputs.
 The same resolved run SHALL produce the same manifest.
 
-#### Scenario: Canonical names
-- **WHEN** a `dev-gguf` run with `--scheduler dpm2m-karras` logs a record
-- **THEN** the model is `dev-gguf` (not `devgguf`) and the scheduler is
-  `dpm2m-karras` (not `dpm2mkarras`)
+#### Scenario: Canonical model name
+- **WHEN** a `dev-gguf` run logs a record
+- **THEN** the model is `dev-gguf` (not `devgguf`)
+
+#### Scenario: Canonical scheduler name
+- **WHEN** an `araminta` run with `--scheduler dpm2m-karras` logs a record
+- **THEN** the scheduler is `dpm2m-karras` (not `dpm2mkarras`)
 
 #### Scenario: Provenance records revisions
 - **WHEN** a weight file is loaded from the HuggingFace cache
@@ -97,3 +100,13 @@ The same resolved run SHALL produce the same manifest.
 #### Scenario: Noise algorithm is recorded
 - **WHEN** any image is generated
 - **THEN** `manifest.noise_algorithm` names the versioned host noise generator
+
+#### Scenario: SDXL LoRA provenance and effective fields
+- **WHEN** an `araminta` run uses `--lora adapter.safetensors --lora-scale 0.5 --clip-skip 2`
+- **THEN** the manifest includes a weight entry for the LoRA with its local path,
+  `lora_scale: 0.5` and `clip_skip: 2`, and changing any of them changes the manifest
+
+#### Scenario: Local GGUF has no effective quantization flag
+- **WHEN** a `dev-gguf` run loads a local `--gguf` file with the default `--quantization q8`
+- **THEN** the manifest omits `quantization`, because the local file ignores the flag;
+  only a Hub GGUF run records the resolved `q8`/`q4`

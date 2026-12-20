@@ -40,3 +40,18 @@
   count) and the OpenSpec deltas.
 - [x] 6.2 Run `cargo fmt --check`, clippy default+metal with `-D warnings`, `cargo test`
   (90 unit + 1 integration) and `openspec validate --all --strict`.
+
+## 7. PR #51 review follow-up
+
+- [x] 7.1 Manifest effective fields from prepared state: SDXL `lora_scale`, `clip_skip`,
+  and a LoRA `WeightSource` with its local path; `quantization` comes only from the
+  prepared pipeline (Hub GGUF), local `--gguf` omits the ignored flag; `selected_device`
+  names the selected device; regression tests for each.
+- [x] 7.2 Image temp name is short and independent of the destination basename
+  (`NAME_MAX` test at 255 bytes); add failed-rename and missing-directory tests.
+- [x] 7.3 Extract `run_batch` and test batch continuation after a failed seed and after
+  a log I/O failure.
+- [x] 7.4 Isolate cache-key tests: CLIP version at fixed identities, per-artifact Hub
+  revisions via production identity helpers, and SDXL parts free of FLUX-only versions.
+- [x] 7.5 Fix OpenSpec scenarios: canonical model/scheduler examples split, `uncond_prompt`
+  only when non-empty; add LoRA/quantization manifest scenarios.

@@ -24,6 +24,14 @@ pub struct PreparedDescription {
     pub width: usize,
     pub steps: usize,
     pub dtype: DType,
+    /// Effective quantization: set only when the actual loaded weights were
+    /// selected from `--quantization` (Hub GGUF). A local `--gguf` path ignores
+    /// the flag, so its effective quantization stays `None`.
+    pub quantization: Option<String>,
+    /// Effective SDXL LoRA scale (None for FLUX, where the flag is ignored).
+    pub lora_scale: Option<f64>,
+    /// Effective SDXL CLIP skip (None for FLUX).
+    pub clip_skip: Option<usize>,
     pub weights: Vec<WeightSource>,
 }
 

@@ -17,12 +17,12 @@ use tracing::info;
 /// Build the embedding cache key. Called only when the cache is enabled: the
 /// LoRA and `--local-model` digests hash entire weight files, which would be
 /// pure overhead on a `--no-cache` run.
-fn embedding_cache_key(
+fn embedding_cache_key_parts(
     args: &Args,
     dtype: DType,
     use_guide_scale: bool,
     remote_identities: &[String],
-) -> Result<CacheKey> {
+) -> Result<Vec<String>> {
     // Embeddings depend on the LoRA file contents, not just its path: a
     // file replaced at the same path must not reuse stale embeddings.
     let lora_key = if let Some(p) = &args.lora {
@@ -65,29 +65,56 @@ fn embedding_cache_key(
     // different configuration collide (e.g. batch-1 emb fed to a batch-2 run).
     let cfg_key = if use_guide_scale { "cfg2" } else { "cfg1" };
     let dtype_key = format!("{dtype:?}");
-    let parts: Vec<&str> = {
-        let mut v: Vec<&str> = vec![
-            "sdxl",
-            &args.prompt,
-            &args.uncond_prompt,
-            cfg_key,
-            &dtype_key,
-        ];
-        if let Some(ref lk) = local_key {
-            v.push(lk);
-        }
-        if let Some(ref lk) = lora_key {
-            v.push(lk);
-        }
-        if let Some(ref cs) = clip_skip_key {
-            v.push(cs);
-        }
-        for id in remote_identities {
-            v.push(id.as_str());
-        }
-        v
-    };
-    Ok(CacheKey::from_parts(&parts))
+    // Deliberately no FLUX encoding-version parts here: the FLUX CLIP bump
+    // must not invalidate SDXL entries.
+    let mut parts: Vec<String> = vec![
+        "sdxl".to_string(),
+        args.prompt.clone(),
+        args.uncond_prompt.clone(),
+        cfg_key.to_string(),
+        dtype_key,
+    ];
+    if let Some(lk) = local_key {
+        parts.push(lk);
+    }
+    if let Some(lk) = lora_key {
+        parts.push(lk);
+    }
+    if let Some(cs) = clip_skip_key {
+        parts.push(cs);
+    }
+    parts.extend(remote_identities.iter().cloned());
+    Ok(parts)
+}
+
+/// Build the embedding cache key. Called only when the cache is enabled: the
+/// LoRA and `--local-model` digests hash entire weight files, which would be
+/// pure overhead on a `--no-cache` run.
+fn embedding_cache_key(
+    args: &Args,
+    dtype: DType,
+    use_guide_scale: bool,
+    remote_identities: &[String],
+) -> Result<CacheKey> {
+    let parts = embedding_cache_key_parts(args, dtype, use_guide_scale, remote_identities)?;
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Ok(CacheKey::from_parts(&refs))
+}
+
+/// Identity parts for the SDXL embedding cache key: the Hub snapshot
+/// revisions of both tokenizers and both text encoders, in a fixed order.
+fn remote_encoder_identities(
+    tokenizer_1: &std::path::Path,
+    tokenizer_2: &std::path::Path,
+    text_encoder_1: &std::path::Path,
+    text_encoder_2: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        crate::hub::cache_identity(tokenizer_1),
+        crate::hub::cache_identity(tokenizer_2),
+        crate::hub::cache_identity(text_encoder_1),
+        crate::hub::cache_identity(text_encoder_2),
+    ]
 }
 
 use super::clip::{ClipEmbedCtx, sdxl_clip_emb};
@@ -107,6 +134,8 @@ struct SdxlPrepared {
     dtype: DType,
     vae_device: Device,
     vae_scale: f64,
+    lora_scale: f64,
+    clip_skip: usize,
     text_embeddings: Tensor,
     unet: unet_2d::UNet2DConditionModel,
     vae: stable_diffusion::vae::AutoEncoderKL,
@@ -139,6 +168,9 @@ impl PreparedPipeline for SdxlPrepared {
             width: self.width,
             steps: self.n_steps,
             dtype: self.dtype,
+            quantization: None,
+            lora_scale: Some(self.lora_scale),
+            clip_skip: Some(self.clip_skip),
             weights: self.weights.clone(),
         }
     }
@@ -249,12 +281,7 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
     let remote_identities: Vec<String> = if is_local {
         Vec::new()
     } else {
-        vec![
-            crate::hub::cache_identity(&tok1_path),
-            crate::hub::cache_identity(&tok2_path),
-            crate::hub::cache_identity(&te1_path),
-            crate::hub::cache_identity(&te2_path),
-        ]
+        remote_encoder_identities(&tok1_path, &tok2_path, &te1_path, &te2_path)
     };
 
     let tok1 = Tokenizer::from_file(&tok1_path).map_err(E::msg)?;
@@ -262,6 +289,14 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
 
     // Load LoRA weights once; shared across UNet and both text encoders.
     let lora_map: Option<std::sync::Arc<HashMap<String, Tensor>>> = if let Some(p) = &args.lora {
+        // The adapter is part of the effective run: record its path alongside
+        // the LoRA scale/clip skip in the manifest so runs differ visibly.
+        weights.push(crate::hub::source_for_path(
+            "lora",
+            None,
+            p,
+            std::path::Path::new(p),
+        ));
         info!("Loading LoRA: {p} (scale {})", args.lora_scale);
         let map = candle_core::safetensors::load(p, &Device::Cpu)?;
         anyhow::ensure!(
@@ -475,6 +510,8 @@ fn prepare_sdxl(args: &Args, device: &Device, dtype: DType) -> Result<SdxlPrepar
         dtype,
         vae_device,
         vae_scale: 0.18215f64,
+        lora_scale: args.lora_scale,
+        clip_skip: args.clip_skip,
         text_embeddings,
         unet,
         vae,
@@ -558,13 +595,56 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    fn remote_args() -> Args {
+        Args::parse_from(["etch", "--model", "araminta"])
+    }
+
+    fn snap(rev: &str, file: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("/cache/models--org--name/snapshots/{rev}/{file}"))
+    }
+
+    fn identities_for(revisions: [&str; 4]) -> Vec<String> {
+        remote_encoder_identities(
+            &snap(revisions[0], "tokenizer.json"),
+            &snap(revisions[1], "tokenizer.json"),
+            &snap(revisions[2], "model.safetensors"),
+            &snap(revisions[3], "model.safetensors"),
+        )
+    }
+
     #[test]
-    fn remote_encoder_identity_changes_the_embedding_cache_key() {
-        let args = Args::parse_from(["etch", "--model", "araminta"]);
-        let a = embedding_cache_key(&args, DType::F32, true, &vec!["rev:a".to_string(); 4])
-            .expect("key a");
-        let b = embedding_cache_key(&args, DType::F32, true, &vec!["rev:b".to_string(); 4])
-            .expect("key b");
-        assert_ne!(a.hex(), b.hex(), "revision change must change the key");
+    fn remote_encoder_identity_positions_all_change_the_embedding_cache_key() {
+        let args = remote_args();
+        let base = ["aaa"; 4];
+        let base_identities = identities_for(base);
+        let base_key = embedding_cache_key(&args, DType::F32, true, &base_identities).expect("key");
+        for i in 0..4 {
+            let mut revisions = base;
+            revisions[i] = "bbb";
+            let identities = identities_for(revisions);
+            assert_ne!(identities, base_identities, "artifact {i} identity changed");
+            let key = embedding_cache_key(&args, DType::F32, true, &identities).expect("key");
+            assert_ne!(
+                base_key.hex(),
+                key.hex(),
+                "artifact {i} must change the key"
+            );
+        }
+    }
+
+    #[test]
+    fn sdxl_key_parts_do_not_include_flux_encoding_versions() {
+        let args = remote_args();
+        let ids = vec!["rev:a".to_string(); 4];
+        let parts = embedding_cache_key_parts(&args, DType::F32, true, &ids).expect("parts");
+        assert!(
+            parts
+                .iter()
+                .all(|p| !p.starts_with("clip_encoding=") && !p.starts_with("t5_encoding=")),
+            "FLUX-only encoding versions leaked into the SDXL key: {parts:?}"
+        );
+        let a = embedding_cache_key(&args, DType::F32, true, &ids).expect("key a");
+        let b = embedding_cache_key(&args, DType::F32, true, &ids).expect("key b");
+        assert_eq!(a.hex(), b.hex(), "key must be deterministic");
     }
 }

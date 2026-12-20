@@ -20,9 +20,11 @@ pub fn save_image(img: &Tensor, path: &str) -> Result<()> {
     // Encode into a unique temporary file in the destination directory and
     // rename it into place only after a complete encode. A failed or
     // interrupted encode never leaves a truncated file at the final path.
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    // The temp name is short and independent of the destination basename: on
+    // filesystems with NAME_MAX=255 a 255-byte destination name would otherwise
+    // push ".{name}.tmp-{pid}-{rand}" past the limit.
     let tmp = path.with_file_name(format!(
-        ".{file_name}.tmp-{}-{}",
+        ".etch-img-{}-{:08x}.tmp",
         std::process::id(),
         rand::random::<u32>()
     ));
@@ -118,6 +120,72 @@ mod tests {
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["t.png".to_string()], "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saves_with_a_max_length_destination_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "etch-test-long-name-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let name = format!("{}.png", "a".repeat(251)); // 255 bytes, NAME_MAX
+        let path = dir.join(&name);
+        save_image(&test_tensor(), path.to_str().expect("utf8 path"))
+            .expect("a 255-byte destination must still save");
+        let img = image::open(&path).expect("readable png");
+        assert_eq!((img.width(), img.height()), (2, 2));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![name]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_rename_keeps_the_previous_destination_and_cleans_the_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "etch-test-rename-fail-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // The destination is a non-empty directory, so rename(temp, dest)
+        // fails after a successful encode.
+        let path = dir.join("blocked.png");
+        std::fs::create_dir_all(&path).expect("create destination dir");
+        std::fs::write(path.join("keep.txt"), b"previous state").expect("write sentinel");
+        let err = save_image(&test_tensor(), path.to_str().expect("utf8 path"))
+            .expect_err("renaming a file over a directory must fail");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.join("keep.txt")).expect("old state intact"),
+            "previous state"
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["blocked.png"], "temp file must be cleaned up");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_destination_directory_fails_without_leaving_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "etch-test-missing-dir-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("missing/out.png");
+        let err = save_image(&test_tensor(), path.to_str().expect("utf8 path"))
+            .expect_err("missing parent must fail");
+        assert!(!err.to_string().is_empty());
+        assert!(std::fs::read_dir(&dir).expect("read dir").next().is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
