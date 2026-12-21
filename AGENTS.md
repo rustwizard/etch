@@ -15,7 +15,7 @@ Backends: Metal on Apple Silicon, CUDA on NVIDIA, or CPU fallback. Weights downl
 - Rust edition: 2024
 - Toolchain: `stable` (pinned in `rust-toolchain.toml`)
 - Author: Rust Wizard
-- License: not specified in `Cargo.toml`; individual models have their own licenses (FLUX.1-dev is non-commercial)
+- License: MIT + NO CLAUDE License (MITNC-1.0), declared via `license-file = "LICENSE"` in `Cargo.toml`; individual models have their own licenses (FLUX.1-dev is non-commercial)
 
 ## Technology stack
 
