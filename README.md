@@ -281,3 +281,9 @@ This is a characteristic of the Araminta model, not a bug. A few ways to get mor
 - Text encoders (×2) — 4 GB
 - VAE — 335 MB
 - Tokenizers — small
+
+## License
+
+The original source code is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This is a source-available license, not OSI-approved open source.
+
+Third-party models, the OpenSpec skills under `.agents/` and `.claude/`, and other third-party dependencies retain their respective licenses.
